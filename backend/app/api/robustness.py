@@ -1,0 +1,179 @@
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.api.deps import limit_for_user, require_role
+from app.core.config import settings
+from app.database.models import AuditLog, FingerprintCopy, SourceImage, User
+from app.database.session import get_db
+from app.schemas.schemas import (
+    AttackOut,
+    CollusionReport,
+    CollusionRequest,
+    RobustnessReport,
+    RobustnessRequest,
+)
+from app.services.auth import ADMIN, INVESTIGATOR, VIEWER
+from app.services.fingerprint_service import WatermarkError, codec_for_source
+from app.services.robustness import ATTACKS, combine_copies, run_suite, score_colluders
+from app.services.storage import StorageBackend, get_storage
+from app.utils.imaging import decode_raster
+
+router = APIRouter(prefix="/robustness", tags=["robustness"])
+
+OTHER_COPIES_SAMPLE = 20
+
+
+@router.get("/attacks", response_model=list[AttackOut], dependencies=[Depends(require_role(VIEWER))])
+def list_attacks():
+    return [
+        AttackOut(
+            name=spec.name,
+            label=spec.label,
+            description=spec.description,
+            level_unit=spec.level_unit,
+            levels=list(spec.levels),
+            geometry_preserved=spec.geometry_preserved,
+        )
+        for spec in ATTACKS.values()
+    ]
+
+
+@router.post(
+    "/test",
+    response_model=RobustnessReport,
+    dependencies=[Depends(limit_for_user("robustness", lambda: settings.robustness_rate_limit))],
+)
+def run_robustness_test(
+    payload: RobustnessRequest,
+    user: User = Depends(require_role(INVESTIGATOR)),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+):
+    """
+    Attack a stored copy and report how well its payload survives.
+    Payloads are compared internally and never returned.
+    """
+    copy = db.get(FingerprintCopy, payload.copy_id)
+    if copy is None or not copy.payload_bits or not copy.storage_key:
+        raise HTTPException(status_code=404, detail="Fingerprint copy not found")
+
+    requested = payload.attacks or list(ATTACKS)
+    unknown = [name for name in requested if name not in ATTACKS]
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown attacks: {', '.join(unknown)}")
+    attack_names = list(dict.fromkeys(requested))
+
+    source = db.get(SourceImage, copy.source_id)
+    marked = decode_raster(storage.get(copy.storage_key)).rgb
+    original = decode_raster(storage.get(source.storage_key)).rgb
+
+    others = db.scalars(
+        select(FingerprintCopy)
+        .where(
+            FingerprintCopy.source_id == copy.source_id,
+            FingerprintCopy.id != copy.id,
+            FingerprintCopy.storage_key.is_not(None),
+        )
+        .limit(OTHER_COPIES_SAMPLE)
+    ).all()
+    other_rgbs = [decode_raster(storage.get(o.storage_key)).rgb for o in others]
+
+    try:
+        codec = codec_for_source(copy.source_id)
+        result = run_suite(
+            codec=codec,
+            marked=marked,
+            payload=copy.payload_bits,
+            original=original,
+            other_rgbs=other_rgbs,
+            attack_names=attack_names,
+            trials=payload.trials,
+            threshold=payload.detection_threshold,
+            seed=payload.seed,
+        )
+    except (WatermarkError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    db.add(
+        AuditLog(
+            action="robustness.test",
+            entity_type="fingerprint_copy",
+            entity_id=copy.id,
+            summary=f"Robustness test: {len(attack_names)} attacks x {payload.trials} trials",
+            actor=user.username,
+        )
+    )
+    db.commit()
+
+    return RobustnessReport(
+        copy_id=copy.id,
+        source_id=copy.source_id,
+        engine=settings.watermark_engine,
+        payload_bits=len(copy.payload_bits),
+        trials=payload.trials,
+        detection_threshold=payload.detection_threshold,
+        **result,
+    )
+
+
+@router.post("/collusion", response_model=CollusionReport, dependencies=[Depends(require_role(ADMIN))])
+def run_collusion(
+    payload: CollusionRequest,
+    user: User = Depends(require_role(ADMIN)),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+):
+    """
+    Combine several copies of the same image the way colluders would, then check which
+    colluders' payloads are still detectable. Returns recipient references, so admin only.
+    """
+    if len(set(payload.copy_ids)) != len(payload.copy_ids):
+        raise HTTPException(status_code=422, detail="Copy IDs must be unique")
+
+    copies = [db.get(FingerprintCopy, cid) for cid in payload.copy_ids]
+    if any(c is None or not c.payload_bits or not c.storage_key for c in copies):
+        raise HTTPException(status_code=404, detail="One or more fingerprint copies were not found")
+
+    source_ids = {c.source_id for c in copies}
+    if len(source_ids) != 1:
+        raise HTTPException(status_code=422, detail="All copies must come from the same source image")
+
+    rasters = [decode_raster(storage.get(c.storage_key)).rgb for c in copies]
+    if any(r.shape != rasters[0].shape for r in rasters):
+        raise HTTPException(status_code=422, detail="Copies must have identical dimensions")
+
+    combined = combine_copies(rasters, payload.mode, payload.seed)
+    source_id = copies[0].source_id
+
+    try:
+        codec = codec_for_source(source_id)
+        targets = [(c.id, c.recipient.reference, c.payload_bits) for c in copies]
+        results = score_colluders(codec, combined, targets, payload.detection_threshold)
+    except (WatermarkError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    detected = sum(1 for r in results if r["detected"])
+    db.add(
+        AuditLog(
+            action="robustness.collusion",
+            entity_type="source_image",
+            entity_id=source_id,
+            summary=f"Collusion test: {len(copies)} copies, mode={payload.mode}, {detected} detected",
+            actor=user.username,
+        )
+    )
+    db.commit()
+
+    return CollusionReport(
+        source_id=source_id,
+        engine=settings.watermark_engine,
+        mode=payload.mode,
+        colluder_count=len(copies),
+        detected_count=detected,
+        results=results,
+        note=(
+            "Detection of a colluder means its payload is still recoverable from the combined image. "
+            "It is probabilistic evidence, not proof of who leaked the image."
+        ),
+    )

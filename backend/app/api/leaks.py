@@ -1,0 +1,62 @@
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.api.deps import limit_for_user, require_role
+from app.core.config import settings
+from app.database.models import Investigation, User
+from app.database.session import get_db
+from app.schemas.schemas import InvestigationDetail, InvestigationSummary
+from app.services.auth import INVESTIGATOR
+from app.services.leak_detection import run_investigation
+from app.services.storage import StorageBackend, get_storage
+from app.utils.validation import ImageValidationError, sanitize_filename
+
+router = APIRouter(
+    tags=["investigations"],
+    dependencies=[Depends(require_role(INVESTIGATOR))],
+)
+
+
+@router.post(
+    "/leaks/detect",
+    response_model=InvestigationDetail,
+    status_code=201,
+    dependencies=[Depends(limit_for_user("detect", lambda: settings.detect_rate_limit))],
+)
+async def detect_leak(
+    file: UploadFile = File(...),
+    user: User = Depends(require_role(INVESTIGATOR)),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+):
+    """Run a leak investigation. The verdict is evidence for human review, not an accusation."""
+    data = await file.read(settings.max_upload_bytes + 1)
+    try:
+        return run_investigation(
+            db=db,
+            storage=storage,
+            filename=sanitize_filename(file.filename or "upload"),
+            data=data,
+            actor=user.username,
+        )
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/investigations", response_model=list[InvestigationSummary])
+def list_investigations(
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    return db.scalars(
+        select(Investigation).order_by(Investigation.created_at.desc()).limit(limit)
+    ).all()
+
+
+@router.get("/investigations/{investigation_id}", response_model=InvestigationDetail)
+def get_investigation(investigation_id: str, db: Session = Depends(get_db)):
+    investigation = db.get(Investigation, investigation_id)
+    if investigation is None:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    return investigation

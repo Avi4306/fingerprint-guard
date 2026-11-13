@@ -1,0 +1,53 @@
+# Production-style stack: PostgreSQL, the FastAPI backend and the nginx-served frontend.
+# Copy .env.example to .env and set POSTGRES_PASSWORD and WATERMARK_SECRET before starting.
+# Requires Docker Compose v2.24 or newer (for the optional env_file entry).
+name: fingerprint-guard
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: fingerprint
+      POSTGRES_USER: fingerprint
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fingerprint -d fingerprint"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    env_file:
+      - path: ./.env
+        required: false
+    # These values override anything in .env, so the container always runs in production mode
+    # against PostgreSQL, whatever the local .env contains.
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgresql+psycopg://fingerprint:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/fingerprint
+      STORAGE_ROOT: /app/data/storage
+      WATERMARK_KEY_FILE: /app/data/watermark.key
+      NEURAL_CHECKPOINT: /app/data/models/hidden_active.pt
+      CORS_ORIGINS: '["${PUBLIC_ORIGIN:-http://localhost:8080}"]'
+    volumes:
+      - appdata:/app/data
+    depends_on:
+      db:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-8080}:80"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  appdata:
