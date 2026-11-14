@@ -1,3 +1,5 @@
+from math import isfinite
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,7 +16,8 @@ from app.schemas.schemas import (
     RobustnessRequest,
 )
 from app.services.auth import ADMIN, INVESTIGATOR, VIEWER
-from app.services.fingerprint_service import WatermarkError, codec_for_source
+from app.services.fingerprint_service import WatermarkError
+from leakproof.config import WM_VERSION
 from app.services.robustness import ATTACKS, combine_copies, run_suite, score_colluders
 from app.services.storage import StorageBackend, get_storage
 from app.utils.imaging import decode_raster
@@ -24,6 +27,40 @@ router = APIRouter(prefix="/robustness", tags=["robustness"])
 OTHER_COPIES_SAMPLE = 20
 
 
+def _copy_delta(copy: FingerprintCopy) -> float:
+    record = copy.issuance_record
+
+    if not isinstance(record, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="Copy has no valid issuance record",
+        )
+
+    params = record.get("watermark_params")
+
+    if not isinstance(params, dict) or params.get("version") != WM_VERSION:
+        raise HTTPException(
+            status_code=422,
+            detail="Copy has invalid watermark parameters",
+        )
+
+    delta = params.get("delta")
+
+    if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+        raise HTTPException(
+            status_code=422,
+            detail="Copy has invalid watermark strength",
+        )
+
+    delta = float(delta)
+
+    if not isfinite(delta) or not 0 < delta <= 255:
+        raise HTTPException(
+            status_code=422,
+            detail="Copy has invalid watermark strength",
+        )
+
+    return delta
 @router.get("/attacks", response_model=list[AttackOut], dependencies=[Depends(require_role(VIEWER))])
 def list_attacks():
     return [
@@ -65,6 +102,9 @@ def run_robustness_test(
     attack_names = list(dict.fromkeys(requested))
 
     source = db.get(SourceImage, copy.source_id)
+    if source is None or not source.storage_key:
+        raise HTTPException(status_code=404, detail="Source image not found")
+
     marked = decode_raster(storage.get(copy.storage_key)).rgb
     original = decode_raster(storage.get(source.storage_key)).rgb
 
@@ -79,10 +119,10 @@ def run_robustness_test(
     ).all()
     other_rgbs = [decode_raster(storage.get(o.storage_key)).rgb for o in others]
 
+    delta = _copy_delta(copy)
+
     try:
-        codec = codec_for_source(copy.source_id)
         result = run_suite(
-            codec=codec,
             marked=marked,
             payload=copy.payload_bits,
             original=original,
@@ -91,10 +131,10 @@ def run_robustness_test(
             trials=payload.trials,
             threshold=payload.detection_threshold,
             seed=payload.seed,
+            delta=delta,
         )
     except (WatermarkError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-
     db.add(
         AuditLog(
             action="robustness.test",
@@ -109,7 +149,7 @@ def run_robustness_test(
     return RobustnessReport(
         copy_id=copy.id,
         source_id=copy.source_id,
-        engine=settings.watermark_engine,
+        engine=WM_VERSION,
         payload_bits=len(copy.payload_bits),
         trials=payload.trials,
         detection_threshold=payload.detection_threshold,
@@ -146,10 +186,28 @@ def run_collusion(
     combined = combine_copies(rasters, payload.mode, payload.seed)
     source_id = copies[0].source_id
 
+    deltas = {_copy_delta(copy) for copy in copies}
+
+    if len(deltas) != 1:
+        raise HTTPException(
+            status_code=422,
+            detail="Copies use different watermark strengths",
+        )
+
+    delta = deltas.pop()
+
     try:
-        codec = codec_for_source(source_id)
-        targets = [(c.id, c.recipient.reference, c.payload_bits) for c in copies]
-        results = score_colluders(codec, combined, targets, payload.detection_threshold)
+        targets = [
+            (copy.id, copy.recipient.reference, copy.payload_bits)
+            for copy in copies
+        ]
+
+        results = score_colluders(
+            combined,
+            targets,
+            payload.detection_threshold,
+            delta=delta,
+        )
     except (WatermarkError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -167,7 +225,7 @@ def run_collusion(
 
     return CollusionReport(
         source_id=source_id,
-        engine=settings.watermark_engine,
+        engine=WM_VERSION,
         mode=payload.mode,
         colluder_count=len(copies),
         detected_count=detected,

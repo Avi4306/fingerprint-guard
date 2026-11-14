@@ -2,11 +2,11 @@
 Robustness testing.
 
 Each attack runs on a stored copy whose payload is known. Codec attacks (JPEG, WebP)
-use Pillow's real encoders. The test decodes the attacked image with the active engine
-and compares the result with the ground-truth payload.
+use Pillow's real encoders. The attacked image is decoded with the LeakProof DCT-QIM
+engine and compared with the ground-truth payload.
 
-Attacks that change geometry (resize-only, crop) are decoded at their new size. The
-spread decoder cannot follow a changed layout, so those results are expected to be poor.
+Attacks that change geometry (resize-only, crop) are decoded at their resulting
+dimensions. These attacks may disrupt the watermark's block layout and reduce recovery.
 """
 
 from __future__ import annotations
@@ -22,6 +22,10 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 from app.utils.metrics import psnr
+import cv2
+
+from leakproof.modules.fingerprint import fingerprint_to_bits
+from leakproof.modules.watermark import extract_watermark
 
 AttackFn = Callable[[np.ndarray, float, np.random.Generator], np.ndarray]
 
@@ -182,6 +186,7 @@ ATTACKS: dict[str, AttackSpec] = {
 _ATTACK_INDEX = {name: i for i, name in enumerate(ATTACKS)}
 
 
+
 # ---------- Scoring ----------
 
 @dataclass(frozen=True)
@@ -201,52 +206,89 @@ class Trial:
 
 
 def bits_of(payload: str) -> list[int]:
-    return [1 if ch == "1" else 0 for ch in payload]
+    return [int(bit) for bit in fingerprint_to_bits(payload)]
 
 
-def score_payload(codec: Any, rgb: np.ndarray, target_bits: list[int], threshold: float) -> Score:
-    """Decode rgb and compare it with the target payload. Decode failures count as worst case."""
-    try:
-        decoded = codec.decode(rgb)
-    except ValueError:
-        # Includes WatermarkCapacityError, raised when the image is too small for the layout.
-        return Score(ber=0.5, confidence=0.0, detected=False, exact=False, failed=True)
+def _extract_bits(rgb: np.ndarray, delta: float) -> tuple[list[int], float]:
+    bgr = cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2BGR)
 
-    errors = sum(1 for a, b in zip(target_bits, decoded.bits) if a != b)
-    ber = errors / len(target_bits)
-    return Score(
-        ber=ber,
-        confidence=float(decoded.confidence),
-        detected=ber <= threshold,
-        exact=errors == 0,
-        failed=False,
+    extracted = extract_watermark(
+        bgr,
+        delta=delta,
+        nbits=64,
     )
+
+    bits = np.asarray(extracted["bits"], dtype=np.uint8).reshape(-1).tolist()
+    confidence = float(extracted.get("coherence", 0.0))
+
+    return bits, confidence
+
+
+def score_payload(
+    rgb: np.ndarray,
+    target_bits: list[int],
+    threshold: float,
+    delta: float,
+) -> Score:
+    """Extract the DCT-QIM payload and compare it with the known fingerprint."""
+    try:
+        decoded_bits, confidence = _extract_bits(rgb, delta)
+
+        if len(decoded_bits) != len(target_bits):
+            raise ValueError("Extracted payload has an unexpected length")
+
+        errors = sum(
+            a != b for a, b in zip(target_bits, decoded_bits)
+        )
+
+        ber = errors / len(target_bits)
+
+        return Score(
+            ber=ber,
+            confidence=confidence,
+            detected=ber <= threshold,
+            exact=errors == 0,
+            failed=False,
+        )
+
+    except (ValueError, cv2.error):
+        return Score(
+            ber=0.5,
+            confidence=0.0,
+            detected=False,
+            exact=False,
+            failed=True,
+        )
 
 
 def _run_trial(
     spec: AttackSpec,
-    codec: Any,
     marked: np.ndarray,
     target: list[int],
     level: float,
     rng: np.random.Generator,
     threshold: float,
+    delta: float,
 ) -> Trial:
     started = perf_counter()
+
     attacked = spec.apply(marked, level, rng)
-    score = score_payload(codec, attacked, target, threshold)
+    score = score_payload(attacked, target, threshold, delta)
+
     elapsed_ms = (perf_counter() - started) * 1000.0
 
-    quality: float | None = None
+    quality = None
     if attacked.shape == marked.shape:
         value = psnr(marked, attacked)
         quality = value if math.isfinite(value) else None
+
     return Trial(score=score, psnr_db=quality, runtime_ms=elapsed_ms)
 
 
 def _aggregate(spec: AttackSpec, level: float, runs: list[Trial]) -> dict[str, Any]:
     n = len(runs)
     qualities = [r.psnr_db for r in runs if r.psnr_db is not None]
+
     return {
         "level": float(level),
         "label": f"{level:g} {spec.level_unit}",
@@ -263,7 +305,6 @@ def _aggregate(spec: AttackSpec, level: float, runs: list[Trial]) -> dict[str, A
 
 def run_suite(
     *,
-    codec: Any,
     marked: np.ndarray,
     payload: str,
     original: np.ndarray,
@@ -272,16 +313,18 @@ def run_suite(
     trials: int,
     threshold: float,
     seed: int,
+    delta: float ,
 ) -> dict[str, Any]:
-    """
-    Run each named attack at each of its levels, `trials` times per level.
-    Randomness is seeded per (seed, attack, level, trial), so reruns are reproducible.
-    """
+
     target = bits_of(payload)
 
-    baseline = score_payload(codec, marked, target, threshold)
-    unmarked = score_payload(codec, original, target, threshold)
-    other_scores = [score_payload(codec, rgb, target, threshold) for rgb in other_rgbs]
+    baseline = score_payload(marked, target, threshold, delta)
+    unmarked = score_payload(original, target, threshold, delta)
+
+    other_scores = [
+        score_payload(rgb, target, threshold, delta)
+        for rgb in other_rgbs
+    ]
 
     all_trials: list[Trial] = []
     attack_results: list[dict[str, Any]] = []
@@ -289,37 +332,57 @@ def run_suite(
     for name in attack_names:
         spec = ATTACKS[name]
         a_idx = _ATTACK_INDEX[name]
-        level_results: list[dict[str, Any]] = []
+        level_results = []
 
         for l_idx, level in enumerate(spec.levels):
-            runs: list[Trial] = []
+            runs = []
+
             for t in range(trials):
                 rng = np.random.default_rng([seed, a_idx, l_idx, t])
-                runs.append(_run_trial(spec, codec, marked, target, level, rng, threshold))
+
+                runs.append(
+                    _run_trial(
+                        spec,
+                        marked,
+                        target,
+                        level,
+                        rng,
+                        threshold,
+                        delta,
+                    )
+                )
+
             all_trials.extend(runs)
             level_results.append(_aggregate(spec, level, runs))
 
-        attack_results.append(
-            {
-                "name": spec.name,
-                "label": spec.label,
-                "geometry_preserved": spec.geometry_preserved,
-                "levels": level_results,
-            }
-        )
+        attack_results.append({
+            "name": spec.name,
+            "label": spec.label,
+            "geometry_preserved": spec.geometry_preserved,
+            "levels": level_results,
+        })
 
     n = len(all_trials)
     attributed = [s.detected for s in other_scores]
+
     return {
         "baseline_ber": baseline.ber,
         "baseline_detected": baseline.detected,
         "unmarked_original_ber": unmarked.ber,
         "false_positive": unmarked.detected,
-        "false_attribution_rate": (sum(attributed) / len(attributed)) if attributed else None,
+        "false_attribution_rate": (
+            sum(attributed) / len(attributed) if attributed else None
+        ),
         "other_copies_tested": len(other_scores),
-        "overall_recovery_rate": (sum(t.score.exact for t in all_trials) / n) if n else 0.0,
-        "overall_detection_rate": (sum(t.score.detected for t in all_trials) / n) if n else 0.0,
-        "mean_ber": float(np.mean([t.score.ber for t in all_trials])) if n else 0.0,
+        "overall_recovery_rate": (
+            sum(t.score.exact for t in all_trials) / n if n else 0.0
+        ),
+        "overall_detection_rate": (
+            sum(t.score.detected for t in all_trials) / n if n else 0.0
+        ),
+        "mean_ber": (
+            float(np.mean([t.score.ber for t in all_trials])) if n else 0.0
+        ),
         "attacks": attack_results,
     }
 
@@ -327,20 +390,19 @@ def run_suite(
 # ---------- Collusion ----------
 
 def combine_copies(rgbs: Sequence[np.ndarray], mode: str, seed: int) -> np.ndarray:
-    """
-    Simulate colluders combining their copies.
-      average: pixel-wise mean of all copies.
-      random:  each pixel is copied from a randomly chosen colluder.
-    """
     if len(rgbs) < 2:
         raise ValueError("At least two copies are required for collusion")
-    stack = np.stack([r.astype(np.float32) for r in rgbs])  # (k, H, W, 3)
+
+    stack = np.stack([r.astype(np.float32) for r in rgbs])
 
     if mode == "average":
         combined = stack.mean(axis=0)
     elif mode == "random":
         rng = np.random.default_rng(seed)
-        choice = rng.integers(0, stack.shape[0], size=(1,) + stack.shape[1:])
+        choice = rng.integers(
+            0, stack.shape[0],
+            size=(1,) + stack.shape[1:],
+        )
         combined = np.take_along_axis(stack, choice, axis=0)[0]
     else:
         raise ValueError(f"Unknown collusion mode: {mode}")
@@ -349,28 +411,34 @@ def combine_copies(rgbs: Sequence[np.ndarray], mode: str, seed: int) -> np.ndarr
 
 
 def score_colluders(
-    codec: Any,
     combined: np.ndarray,
     targets: Sequence[tuple[str, str, str]],
     threshold: float,
+    delta: float,
 ) -> list[dict[str, Any]]:
-    """
-    targets: (copy_id, recipient_reference, payload) for each colluder.
-    Decodes the combined image once and compares it with every colluder's payload.
-    """
-    decoded = codec.decode(combined)
-    results: list[dict[str, Any]] = []
+
+    decoded_bits, confidence = _extract_bits(combined, delta)
+
+    results = []
+
     for copy_id, reference, payload in targets:
         target = bits_of(payload)
-        errors = sum(1 for a, b in zip(target, decoded.bits) if a != b)
-        ber = errors / len(target)
-        results.append(
-            {
-                "copy_id": copy_id,
-                "recipient_reference": reference,
-                "ber": ber,
-                "confidence": float(decoded.confidence),
-                "detected": ber <= threshold,
-            }
+
+        if len(decoded_bits) != len(target):
+            raise ValueError("Extracted payload has an unexpected length")
+
+        errors = sum(
+            a != b for a, b in zip(target, decoded_bits)
         )
+
+        ber = errors / len(target)
+
+        results.append({
+            "copy_id": copy_id,
+            "recipient_reference": reference,
+            "ber": ber,
+            "confidence": confidence,
+            "detected": ber <= threshold,
+        })
+
     return results

@@ -37,8 +37,8 @@ class SourceImage(Base):
     size_bytes: Mapped[int] = mapped_column(Integer)
     sha256: Mapped[str] = mapped_column(String(64), index=True, unique=True)
     storage_key: Mapped[str] = mapped_column(String(255), unique=True)
+    
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-
     copies: Mapped[list["FingerprintCopy"]] = relationship(
         back_populates="source", cascade="all, delete-orphan"
     )
@@ -82,6 +82,7 @@ class FingerprintCopy(Base):
     recipient_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     psnr_db: Mapped[float | None] = mapped_column(Float, nullable=True)
     storage_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    issuance_record: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     source: Mapped[SourceImage] = relationship(back_populates="copies")

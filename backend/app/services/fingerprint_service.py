@@ -1,24 +1,24 @@
-import math
-from dataclasses import dataclass
 
+import math
+import io
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.database.models import AuditLog, FingerprintCopy, Recipient, SourceImage
-from app.services.fingerprint_codes import CodeError, PayloadAssigner
-from app.services.key_store import load_master_key
-from app.services.model_registry import get_model_status
 from app.services.storage import StorageBackend
-from app.services.watermark import (
-    CodecParams,
-    DecodeResult,
-    SpreadSpectrumCodec,
-    derive_source_key,
-)
 from app.utils.ids import new_uuid
-from app.utils.imaging import RasterImage, decode_raster, encode_png
-from app.utils.metrics import psnr
+
+from leakproof.config import PATHS, WM_DELTA, WM_VERSION, PAYLOAD_BITS
+from leakproof.modules import crypto
+from leakproof.modules.fingerprint import generate_fingerprint, load_or_create_secret
+from leakproof.modules.watermark import embed_watermark, extract_watermark, capacity_ok
 
 
 class WatermarkError(Exception):
@@ -33,52 +33,29 @@ class EmbedOutcome:
     reason: str | None
 
 
-def _params() -> CodecParams:
-    return CodecParams(
-        payload_bits=settings.watermark_payload_bits,
-        strength=settings.watermark_strength,
-        max_repetitions=settings.watermark_max_repetitions,
-    )
+ALGORITHMS = "fingerprint=HMAC-SHA256(64-bit);watermark=DCT-QIM-v3;hash=SHA-256;signature=Ed25519"
 
 
-def _pixel_limit() -> int:
-    if settings.watermark_engine == "neural":
-        return settings.neural_max_pixels
-    return settings.watermark_max_pixels
+def _decode(data: bytes) -> np.ndarray:
+    try:
+        image = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+        return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    except Exception as exc:
+        raise WatermarkError("Could not decode the source image") from exc
 
 
-def _check_size(raster: RasterImage) -> None:
-    height, width = raster.rgb.shape[:2]
-    limit = _pixel_limit()
-    if height * width > limit:
-        raise WatermarkError(
-            f"Image has {height * width:,} pixels; the current {settings.watermark_engine} engine limit is {limit:,}"
-        )
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _codec(source_id: str):
-    if settings.watermark_engine == "neural":
-        status = get_model_status()
-        if not status.usable:
-            raise WatermarkError(
-                "The neural engine is selected but no usable trained model is available. "
-                + " ".join(status.notes)
-            )
-        try:
-            from app.services.neural_codec import load_neural_codec
-        except ImportError as exc:
-            raise WatermarkError("The neural engine needs PyTorch, which is not installed") from exc
-        return load_neural_codec()
-    return SpreadSpectrumCodec(derive_source_key(load_master_key(), source_id), _params())
+def _init_keys():
+    PATHS.ensure()
+    crypto.load_or_create_keys(PATHS.private_key, PATHS.public_key)
+    load_or_create_secret(PATHS.hmac_secret)
 
 
-def codec_for_source(source_id: str):
-    """Public accessor for the codec that the active engine uses for a source image."""
-    return _codec(source_id)
-
-
-def _to_bits(payload: str) -> list[int]:
-    return [1 if ch == "1" else 0 for ch in payload]
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def embed_copies(
@@ -89,79 +66,112 @@ def embed_copies(
     recipients: list[Recipient],
     actor: str | None = None,
 ) -> list[EmbedOutcome]:
-    """
-    Create one fingerprinted PNG per recipient that does not already have one.
-    Each payload comes from the source's fingerprint scheme. Each copy is verified
-    by decoding before it is stored, and storage and database writes are rolled back
-    together on failure.
-    """
+
     existing_rows = db.scalars(
         select(FingerprintCopy).where(FingerprintCopy.source_id == source.id)
     ).all()
+
     existing = {copy.recipient_id: copy for copy in existing_rows}
-
-    schemes = {copy.scheme for copy in existing_rows}
-    if len(schemes) > 1:
-        raise WatermarkError(
-            "Existing copies of this image use mixed fingerprint schemes; resolve this before adding more"
-        )
-    scheme = schemes.pop() if schemes else settings.fingerprint_scheme
-
-    taken = {copy.payload_bits for copy in existing_rows if copy.payload_bits}
-    used_indexes = {copy.recipient_index for copy in existing_rows if copy.recipient_index is not None}
-
     pending = [r for r in recipients if r.id not in existing]
-    created: dict[str, FingerprintCopy] = {}
+
+    created = {}
 
     if pending:
-        original = decode_raster(storage.get(source.storage_key))
-        _check_size(original)
-        codec = _codec(source.id)
+        _init_keys()
 
-        try:
-            assigner = PayloadAssigner(
-                scheme=scheme,
-                source_id=source.id,
-                key=derive_source_key(load_master_key(), source.id),
-                payload_bits=settings.watermark_payload_bits,
-                taken=taken,
-                used_indexes=used_indexes,
-                rs_parity_bytes=settings.rs_parity_bytes,
-                tardos_cutoff=settings.tardos_cutoff,
+        original_bytes = storage.get(source.storage_key)
+        original = _decode(original_bytes)
+
+        if not capacity_ok(original):
+            raise WatermarkError(
+                "Image is too small for LeakProof DCT-QIM watermarking. "
+                "Use an image with at least 256 pixels per side and sufficient 8x8 blocks."
             )
-        except CodeError as exc:
-            raise WatermarkError(str(exc)) from exc
 
-        written: list[str] = []
+        secret = load_or_create_secret(PATHS.hmac_secret)
+        private_key = crypto.load_private_key(PATHS.private_key)
+
+        written = []
+
         try:
             for recipient in pending:
-                try:
-                    payload, index = assigner.assign(recipient.reference)
-                except CodeError as exc:
-                    raise WatermarkError(str(exc)) from exc
+                fingerprint = generate_fingerprint(
+                    recipient.id,
+                    source.id,
+                    secret,
+                    PAYLOAD_BITS,
+                )
 
-                expected_bits = _to_bits(payload)
-                marked = codec.embed(original.rgb, expected_bits)
-                if codec.decode(marked).bits != expected_bits:
-                    raise WatermarkError("Watermark verification failed for this image")
+                marked = embed_watermark(
+                    original,
+                    fingerprint,
+                    delta=WM_DELTA,
+                    nbits=PAYLOAD_BITS,
+                )
 
-                score = psnr(original.rgb, marked)
+                decoded = extract_watermark(
+                    marked,
+                    delta=WM_DELTA,
+                    nbits=PAYLOAD_BITS,
+                )
+
+                if not np.array_equal(
+                    decoded["bits"],
+                    np.unpackbits(
+                        np.frombuffer(bytes.fromhex(fingerprint), dtype=np.uint8)
+                    )[:PAYLOAD_BITS],
+                ):
+                    raise WatermarkError("DCT-QIM watermark verification failed")
+
+                ok, buffer = cv2.imencode(".png", marked)
+                if not ok:
+                    raise WatermarkError("Could not encode watermarked image")
+
+                copy_bytes = buffer.tobytes()
                 copy_id = new_uuid()
                 storage_key = f"copies/{copy_id}.png"
-                storage.put(storage_key, encode_png(RasterImage(rgb=marked, alpha=original.alpha)))
+
+                storage.put(storage_key, copy_bytes)
                 written.append(storage_key)
+
+                record = {
+                    "image_id": source.id,
+                    "recipient_id": recipient.id,
+                    "fingerprint": fingerprint,
+                    "image_hash": source.sha256,
+                    "copy_hash": _sha256(copy_bytes),
+                    "copy_file": f"{copy_id}.png",
+                    "timestamp": _now(),
+                    "schema_version": 2,
+                    "algorithms": ALGORITHMS,
+                    "watermark_params": {
+                        "delta": WM_DELTA,
+                        "payload_bits": PAYLOAD_BITS,
+                        "version": WM_VERSION,
+                    },
+                }
+
+                signed_record = crypto.sign_record(record, private_key)
+
+                score = 10 * math.log10(
+                    (255.0 ** 2) /
+                    max(float(np.mean((original.astype(np.float64) -
+                                        marked.astype(np.float64)) ** 2)), 1e-12)
+                )
 
                 copy = FingerprintCopy(
                     id=copy_id,
                     source=source,
                     recipient=recipient,
                     status="ready",
-                    payload_bits=payload,
-                    scheme=scheme,
-                    recipient_index=index,
-                    psnr_db=score if math.isfinite(score) else None,
+                    payload_bits=fingerprint,
+                    scheme="dct-qim-v3",
+                    recipient_index=None,
+                    psnr_db=score,
                     storage_key=storage_key,
+                    issuance_record=signed_record,
                 )
+
                 db.add(copy)
                 created[recipient.id] = copy
 
@@ -170,21 +180,26 @@ def embed_copies(
                     action="fingerprint.embed",
                     entity_type="source_image",
                     entity_id=source.id,
-                    summary=f"Generated {len(created)} {scheme} copies of '{source.title}'",
+                    summary=f"Generated {len(created)} DCT-QIM copies of '{source.title}'",
                     actor=actor,
                 )
             )
+
             db.commit()
+
         except Exception:
             db.rollback()
             for key in written:
                 storage.delete(key)
             raise
 
-    outcomes: list[EmbedOutcome] = []
+    outcomes = []
+
     for recipient in recipients:
         if recipient.id in created:
-            outcomes.append(EmbedOutcome(recipient, created[recipient.id], True, None))
+            outcomes.append(
+                EmbedOutcome(recipient, created[recipient.id], True, None)
+            )
         else:
             outcomes.append(
                 EmbedOutcome(
@@ -194,14 +209,22 @@ def embed_copies(
                     "Recipient already has a copy of this image",
                 )
             )
+
     return outcomes
 
 
-def extract_payload(*, data: bytes, source_id: str) -> DecodeResult:
+def extract_payload(*, data: bytes, source_id: str):
     """
-    Blind extraction for a suspect image. The caller names the candidate source,
-    because the key is per source.
+    Extract a DCT-QIM fingerprint without relying on the old Spread Spectrum codec.
     """
-    raster = decode_raster(data)
-    _check_size(raster)
-    return _codec(source_id).decode(raster.rgb)
+    try:
+        image = _decode(data)
+        result = extract_watermark(
+            image,
+            delta=WM_DELTA,
+            nbits=PAYLOAD_BITS,
+        )
+        return result
+    except Exception as exc:
+        raise WatermarkError(str(exc)) from exc
+

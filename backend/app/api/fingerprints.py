@@ -17,7 +17,7 @@ from app.schemas.schemas import (
 from app.services.auth import ADMIN, INVESTIGATOR
 from app.services.fingerprint_service import WatermarkError, embed_copies, extract_payload
 from app.services.storage import StorageBackend, get_storage
-from app.services.watermark import WatermarkCapacityError
+
 from app.utils.validation import ImageValidationError, inspect_image
 
 router = APIRouter(
@@ -52,7 +52,7 @@ def embed(
             recipients=[by_id[rid] for rid in recipient_ids],
             actor=user.username,
         )
-    except (WatermarkCapacityError, WatermarkError) as exc:
+    except  WatermarkError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     results = [
@@ -122,10 +122,7 @@ async def extract(
     source_id: str = Form(..., min_length=1, max_length=36),
     db: Session = Depends(get_db),
 ):
-    """
-    Diagnostic blind extraction. Returns the recovered payload and per-bit confidence.
-    Restricted to administrators because the payload maps to a recipient.
-    """
+        
     source = db.get(SourceImage, source_id)
     if source is None:
         raise HTTPException(status_code=404, detail="Source image not found")
@@ -139,14 +136,15 @@ async def extract(
         result = extract_payload(data=data, source_id=source.id)
     except ImageValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except (WatermarkCapacityError, WatermarkError) as exc:
+    except WatermarkError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    payload = "".join(str(bit) for bit in result.bits)
+    payload = "".join(str(int(bit)) for bit in result["bits"])
+
     return ExtractResponse(
         source_id=source.id,
         payload=payload,
         payload_length=len(payload),
-        bit_confidence=result.bit_confidence,
-        confidence=result.confidence,
+        bit_confidence=[],
+        confidence=float(result["coherence"]),
     )

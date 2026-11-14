@@ -14,7 +14,6 @@ from app.utils.validation import ImageValidationError, sanitize_filename
 
 router = APIRouter(
     tags=["investigations"],
-    dependencies=[Depends(require_role(INVESTIGATOR))],
 )
 
 
@@ -32,6 +31,13 @@ async def detect_leak(
 ):
     """Run a leak investigation. The verdict is evidence for human review, not an accusation."""
     data = await file.read(settings.max_upload_bytes + 1)
+
+    if len(data) > settings.max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail="Image exceeds the upload size limit",
+        )
+
     try:
         return run_investigation(
             db=db,
@@ -42,6 +48,11 @@ async def detect_leak(
         )
     except ImageValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="A registered image or copy file is missing from storage.",
+        ) from exc
 
 
 @router.get("/investigations", response_model=list[InvestigationSummary])
@@ -55,8 +66,13 @@ def list_investigations(
 
 
 @router.get("/investigations/{investigation_id}", response_model=InvestigationDetail)
-def get_investigation(investigation_id: str, db: Session = Depends(get_db)):
+def get_investigation(
+    investigation_id: str,
+    db: Session = Depends(get_db),
+):
     investigation = db.get(Investigation, investigation_id)
+
     if investigation is None:
         raise HTTPException(status_code=404, detail="Investigation not found")
+
     return investigation

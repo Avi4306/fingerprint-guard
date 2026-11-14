@@ -2,8 +2,8 @@ import os
 from dataclasses import dataclass
 from io import BytesIO
 
-from PIL import Image
 
+from PIL import Image, ImageOps
 
 class ImageValidationError(ValueError):
     """Raised when an upload is not an acceptable image."""
@@ -40,7 +40,8 @@ def inspect_image(data: bytes, max_bytes: int) -> ImageInfo:
     try:
         with Image.open(BytesIO(data)) as probe:
             fmt = probe.format or ""
-            width, height = probe.size
+            oriented = ImageOps.exif_transpose(probe)
+            width, height = oriented.size
             probe.verify()
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
         raise ImageValidationError("File is not a readable image") from exc
