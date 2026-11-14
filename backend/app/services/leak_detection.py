@@ -723,7 +723,7 @@ def run_investigation(
                 "scheme": copy.scheme,
                 "created_at": copy.created_at.isoformat(),
             }
-
+    modification_analysis_raw = None
     modification_output = {
         "status": "not_evaluated",
         "reason": "No uniquely identified registered source is available for comparison.",
@@ -771,6 +771,7 @@ def run_investigation(
                 original=original_bgr,
                 file_bytes=data,
             )
+            modification_analysis_raw = modification
 
             modification_output = {
                 "status": "completed",
