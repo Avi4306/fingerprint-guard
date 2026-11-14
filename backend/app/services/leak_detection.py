@@ -21,7 +21,8 @@ from leakproof.modules import crypto
 from leakproof.modules.alignment import align
 from leakproof.modules.watermark import extract_watermark, rank_candidates, decide as watermark_decide
 from leakproof.modules.correlation import correlate, decide_corr
-
+from leakproof.modules.modification import analyze_modifications
+from leakproof.modules.image_forensics import analyze_image
 VERDICT_EXACT = "exact_copy_match"
 VERDICT_PROBABLE = "probable_source"
 VERDICT_COLLUSION = "collusion_suspected"
@@ -484,6 +485,7 @@ def _evaluate_source(source, copies, image_bgr, storage):
     )
 
     return evidence
+
 def decide(evidences, exact_hits):
     if len(exact_hits) > 1:
         return Decision(
@@ -506,6 +508,7 @@ def decide(evidences, exact_hits):
             1.0,
             ["The uploaded file is byte-identical to a registered, signed copy."],
         )
+
     evaluated = [
         evidence for evidence in evidences
         if evidence.outcome != NOT_EVALUABLE
@@ -531,74 +534,75 @@ def decide(evidences, exact_hits):
 
         blind_recipient = None
 
-        if evidence.outcome == "match" and evidence.ranked:
+        if evidence.ranked:
             blind_recipient = evidence.ranked[0].get("recipient_id")
 
-        if corr_status == "ATTRIBUTED":
-            if blind_recipient is None:
-                return Decision(
-                    VERDICT_INCONCLUSIVE,
-                    None,
-                    None,
-                    0.0,
-                    [
-                        "Correlation identified a recipient, but blind watermark evidence did not independently attribute one.",
-                        "Both attribution signals must independently support the same recipient.",
-                    ],
-                )
-            if blind_recipient != corr_recipient:
-                return Decision(
-                    VERDICT_INCONCLUSIVE,
-                    None,
-                    None,
-                    0.0,
-                    [
-                        "Blind watermark and informed correlation identified different recipients.",
-                        "Conflicting attribution evidence requires human investigation.",
-                    ],
-                )
-
-            correlation_copy = next(
-                (
-                    item for item in evidence.ranked
-                    if item.get("recipient_id") == corr_recipient
-                ),
-                None,
-            )
-
-            if correlation_copy is None:
-                return Decision(
-                    VERDICT_INCONCLUSIVE,
-                    None,
-                    None,
-                    0.0,
-                    ["Correlation attribution could not be matched to a registered copy."],
-                )
-
-        elif corr_status == "AMBIGUOUS":
+        if corr_status != "ATTRIBUTED":
             return Decision(
                 VERDICT_INCONCLUSIVE,
                 None,
                 None,
                 0.0,
                 [
-                    "Correlation detected overlapping recipient patterns.",
-                    "The recipient cannot be uniquely identified.",
+                    f"Blind watermark attribution was not independently confirmed by correlation. Correlation status: {corr_status}.",
+                    "Both attribution signals must independently support the same recipient.",
                 ],
+            )
+
+        if blind_recipient is None:
+            return Decision(
+                VERDICT_INCONCLUSIVE,
+                None,
+                None,
+                0.0,
+                [
+                    "Correlation identified a recipient, but blind watermark evidence did not independently attribute one.",
+                    "Both attribution signals must independently support the same recipient.",
+                ],
+            )
+
+        if blind_recipient != corr_recipient:
+            return Decision(
+                VERDICT_INCONCLUSIVE,
+                None,
+                None,
+                0.0,
+                [
+                    "Blind watermark and informed correlation identified different recipients.",
+                    "Conflicting attribution evidence requires human investigation.",
+                ],
+            )
+
+        correlation_copy = next(
+            (
+                item for item in evidence.ranked
+                if item.get("recipient_id") == corr_recipient
+            ),
+            None,
+        )
+
+        if correlation_copy is None:
+            return Decision(
+                VERDICT_INCONCLUSIVE,
+                None,
+                None,
+                0.0,
+                ["Correlation attribution could not be matched to a registered copy."],
             )
 
         return Decision(
             VERDICT_PROBABLE,
             evidence.source_id,
-            evidence.best_copy_id,
+            correlation_copy.get("copy_id"),
             evidence.confidence,
             [
-                "LeakProof identified one registered recipient fingerprint using blind watermark evidence.",
-                "The statistical attribution thresholds were satisfied.",
-                "Correlation evidence was recorded independently and did not contradict the blind result.",
+                "Blind watermark and informed correlation independently identified the same recipient.",
+                "The statistical watermark attribution thresholds were satisfied.",
+                "The correlation attribution thresholds were satisfied.",
                 "This result requires independent human review.",
             ],
         )
+
     if len(matches) > 1:
         return Decision(
             VERDICT_INCONCLUSIVE,
@@ -648,7 +652,6 @@ def decide(evidences, exact_hits):
             "The image may be unmarked, altered, or from an unregistered source.",
         ],
     )
-
 
 def run_investigation(
     *,
@@ -721,6 +724,120 @@ def run_investigation(
                 "created_at": copy.created_at.isoformat(),
             }
 
+    modification_output = {
+        "status": "not_evaluated",
+        "reason": "No uniquely identified registered source is available for comparison.",
+    }
+
+    if image_bgr is None:
+        modification_output["reason"] = "Image exceeded the processing pixel limit."
+    elif decision.source_id:
+        try:
+            source = db.get(SourceImage, decision.source_id)
+
+            if source is None:
+                raise FileNotFoundError("Registered source image not found.")
+
+            original_raster = decode_raster(
+                storage.get(source.storage_key)
+            )
+
+            original_bgr = cv2.cvtColor(
+                original_raster.rgb,
+                cv2.COLOR_RGB2BGR,
+            )
+
+            reference_bgr = original_bgr
+            reference_type = "registered_original"
+
+            if decision.copy_id:
+                copy_record = db.get(FingerprintCopy, decision.copy_id)
+
+                if copy_record is not None:
+                    copy_raster = decode_raster(
+                        storage.get(copy_record.storage_key)
+                    )
+
+                    reference_bgr = cv2.cvtColor(
+                        copy_raster.rgb,
+                        cv2.COLOR_RGB2BGR,
+                    )
+
+                    reference_type = "issued_copy"
+
+            modification = analyze_modifications(
+                image_bgr,
+                reference_bgr,
+                original=original_bgr,
+                file_bytes=data,
+            )
+
+            modification_output = {
+                "status": "completed",
+                "reference_type": reference_type,
+                "alignment": modification.get("alignment"),
+                "file": modification.get("file"),
+                "findings": modification.get("findings", []),
+                "notes": modification.get("notes", []),
+                "metrics": modification.get("metrics"),
+                "tone": modification.get("tone"),
+                "blur": modification.get("blur"),
+            }
+
+        except Exception as exc:
+            modification_output = {
+                "status": "failed",
+                "reason": str(exc),
+            }
+    forensics_output = {
+        "status": "not_evaluated",
+        "reason": "Image exceeded the processing pixel limit.",
+    }
+
+    if image_bgr is not None:
+        try:
+            reference_bgr = None
+
+            if decision.source_id:
+                source_record = db.get(SourceImage, decision.source_id)
+
+                if source_record is not None:
+                    reference_raster = decode_raster(
+                        storage.get(source_record.storage_key)
+                    )
+
+                    reference_bgr = cv2.cvtColor(
+                        reference_raster.rgb,
+                        cv2.COLOR_RGB2BGR,
+                    )
+
+            forensic = analyze_image(
+                data,
+                reference=reference_bgr,
+            )
+
+            forensics_output = {
+                "status": "completed",
+                "metadata": {
+                    "format": forensic.get("format"),
+                    "mode": forensic.get("mode"),
+                    "width": forensic.get("width"),
+                    "height": forensic.get("height"),
+                    "exif": forensic.get("exif"),
+                    "jpeg_quality_estimate": forensic.get(
+                        "jpeg_quality_estimate"
+                    ),
+                },
+                "ela_stats": forensic.get("ela_stats"),
+                "comparison": forensic.get("comparison"),
+                "observations": forensic.get("observations", []),
+            }
+
+        except Exception as exc:
+            forensics_output = {
+                "status": "failed",
+                "reason": str(exc),
+            }
     investigation_id = new_uuid()
     storage_key = f"investigations/{investigation_id}.{info.extension}"
 
@@ -738,6 +855,8 @@ def run_investigation(
         "image_pixels": info.width * info.height,
         "watermark_version": WM_VERSION,
         "payload_bits": PAYLOAD_BITS,
+        "modification_analysis": modification_output,
+        "image_forensics": forensics_output,
     }
 
     investigation = Investigation(
