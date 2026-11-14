@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass, field
-
+import tempfile
+from pathlib import Path
 import cv2
 import numpy as np
 from sqlalchemy import select
@@ -23,6 +24,7 @@ from leakproof.modules.watermark import extract_watermark, rank_candidates, deci
 from leakproof.modules.correlation import correlate, decide_corr
 from leakproof.modules.modification import analyze_modifications
 from leakproof.modules.image_forensics import analyze_image
+from leakproof.modules.visuals import build_visuals, four_panel
 VERDICT_EXACT = "exact_copy_match"
 VERDICT_PROBABLE = "probable_source"
 VERDICT_COLLUSION = "collusion_suspected"
@@ -844,6 +846,150 @@ def run_investigation(
 
     storage.put(storage_key, data)
 
+    visuals_output = {
+        "status": "not_evaluated",
+        "images": {},
+    }
+
+    visual_storage_keys = []
+
+    if image_bgr is not None:
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                paths = {}
+
+                if decision.source_id:
+                    source_record = db.get(
+                        SourceImage,
+                        decision.source_id,
+                    )
+
+                    if source_record is not None:
+                        original_raster = decode_raster(
+                            storage.get(source_record.storage_key)
+                        )
+
+                        visual_original = cv2.cvtColor(
+                            original_raster.rgb,
+                            cv2.COLOR_RGB2BGR,
+                        )
+
+                        visual_issued = None
+
+                        if decision.copy_id:
+                            copy_record = db.get(
+                                FingerprintCopy,
+                                decision.copy_id,
+                            )
+
+                            if copy_record is not None:
+                                copy_raster = decode_raster(
+                                    storage.get(copy_record.storage_key)
+                                )
+
+                                visual_issued = cv2.cvtColor(
+                                    copy_raster.rgb,
+                                    cv2.COLOR_RGB2BGR,
+                                )
+
+                        analysis_for_visuals = (
+                            modification_analysis_raw
+                            if modification_analysis_raw is not None
+                            else {"alignment": {"ok": False}}
+                        )
+
+                        generated_paths = build_visuals(
+                            analysis_for_visuals,
+                            visual_original,
+                            image_bgr,
+                            issued=visual_issued,
+                            out_dir=temp_dir,
+                            prefix="inv",
+                        )
+
+                        paths.update({
+                            key: value
+                            for key, value in generated_paths.items()
+                            if isinstance(value, str)
+                            and Path(value).is_file()
+                        })
+
+                suspicious_path = str(
+                    Path(temp_dir) / "suspicious.png"
+                )
+
+                if not any(
+                    Path(path).name == "suspicious.png"
+                    for path in paths.values()
+                ):
+                    if not cv2.imwrite(suspicious_path, image_bgr):
+                        raise RuntimeError(
+                            "Could not save suspicious image for comparison."
+                        )
+
+                    paths["suspicious"] = suspicious_path
+
+                labels = {
+                    "t1": "REGISTERED ORIGINAL",
+                    "s1": "Source image on record",
+                    "t2": "ISSUED COPY",
+                    "s2": "Recipient copy",
+                    "t3": "ANALYSIS VIEW",
+                    "s3": "Aligned reconstruction",
+                    "t4": "SUSPICIOUS IMAGE",
+                    "s4": "Uploaded image under investigation",
+                }
+
+                panel_path = str(
+                    Path(temp_dir) / "four_panel.png"
+                )
+
+                four_panel(
+                    paths,
+                    labels,
+                    panel_path,
+                    annotate=True,
+                    issued_placeholder=[
+                        "RECIPIENT NOT DETERMINED",
+                        "Recipient could not be",
+                        "reliably identified",
+                    ],
+                )
+
+                paths["four_panel"] = panel_path
+
+                for name, file_path in paths.items():
+                    image_key = (
+                        f"investigations/{investigation_id}/visuals/"
+                        f"{name}.png"
+                    )
+
+                    visual_storage_keys.append(image_key)
+
+                    storage.put(
+                        image_key,
+                        Path(file_path).read_bytes(),
+                    )
+
+                    visuals_output["images"][name] = {
+                        "storage_key": image_key,
+                    }
+
+                visuals_output["status"] = "completed"
+
+        except Exception as exc:
+            for key in visual_storage_keys:
+                try:
+                    storage.delete(key)
+                except Exception:
+                    pass
+
+            visuals_output = {
+                "status": "failed",
+                "reason": str(exc),
+                "images": {},
+            }
+
     result = {
         "reasons": decision.reasons,
         "disclaimer": DISCLAIMER,
@@ -899,8 +1045,13 @@ def run_investigation(
         db.commit()
     except Exception:
         db.rollback()
-        storage.delete(storage_key)
-        raise
 
+        for key in [storage_key, *visual_storage_keys]:
+            try:
+                storage.delete(key)
+            except Exception:
+                pass
+
+        raise
     db.refresh(investigation)
     return investigation
