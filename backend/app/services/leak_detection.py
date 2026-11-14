@@ -938,6 +938,12 @@ def run_investigation(
                     "s3": "Aligned reconstruction",
                     "t4": "SUSPICIOUS IMAGE",
                     "s4": "Uploaded image under investigation",
+                    "annotate": True,
+                    "issued_placeholder": [
+                        "RECIPIENT NOT DETERMINED",
+                        "Recipient could not be",
+                        "reliably identified",
+                    ],
                 }
 
                 panel_path = str(
@@ -948,12 +954,6 @@ def run_investigation(
                     paths,
                     labels,
                     panel_path,
-                    annotate=True,
-                    issued_placeholder=[
-                        "RECIPIENT NOT DETERMINED",
-                        "Recipient could not be",
-                        "reliably identified",
-                    ],
                 )
 
                 paths["four_panel"] = panel_path
@@ -1004,6 +1004,7 @@ def run_investigation(
         "payload_bits": PAYLOAD_BITS,
         "modification_analysis": modification_output,
         "image_forensics": forensics_output,
+        "visual_evidence": visuals_output,
     }
 
     investigation = Investigation(
