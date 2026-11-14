@@ -18,6 +18,7 @@ from app.utils.validation import inspect_image
 
 from leakproof.config import PAYLOAD_BITS, WM_DELTA, WM_VERSION
 from leakproof.modules import crypto
+from leakproof.modules.alignment import align
 from leakproof.modules.watermark import extract_watermark, rank_candidates, decide as watermark_decide
 
 
@@ -232,7 +233,8 @@ def _exact_matches(db, storage, leak_sha):
     }
 
 
-def _evaluate_source(source, copies, image_bgr):
+
+def _evaluate_source(source, copies, image_bgr, storage):
     verified = []
     rejected = []
 
@@ -276,27 +278,84 @@ def _evaluate_source(source, copies, image_bgr):
         for copy in verified
     }
 
+    original_data = storage.get(source.storage_key)
+    original_raster = decode_raster(original_data)
+    original_bgr = cv2.cvtColor(
+        original_raster.rgb,
+        cv2.COLOR_RGB2BGR,
+    )
+
+    attempts = []
+
     try:
-        extracted = extract_watermark(
+        direct = extract_watermark(
             image_bgr,
             delta=delta,
             nbits=PAYLOAD_BITS,
             expected_size=(source.width, source.height),
         )
+        attempts.append({
+            "method": "direct",
+            "extracted": direct,
+            "geometry": None,
+        })
     except (ValueError, cv2.error) as exc:
-        return _not_evaluable(source, str(exc))
+        direct_error = str(exc)
+    else:
+        direct_error = None
 
-    ranked = rank_candidates(
-        extracted["bits"],
-        candidates,
-        nbits=PAYLOAD_BITS,
+    alignment_result = align(image_bgr, original_bgr)
+
+    if alignment_result["ok"]:
+        try:
+            aligned = extract_watermark(
+                alignment_result["warped"],
+                delta=delta,
+                nbits=PAYLOAD_BITS,
+                mask=alignment_result["mask"],
+            )
+            attempts.append({
+                "method": "aligned",
+                "extracted": aligned,
+                "geometry": alignment_result["geometry"],
+            })
+        except (ValueError, cv2.error) as exc:
+            alignment_result["reason"] = (
+                f"Aligned extraction failed: {exc}"
+            )
+
+    if not attempts:
+        notes = [
+            direct_error or "Direct extraction failed.",
+            alignment_result.get("reason", "Alignment failed."),
+        ]
+        return _not_evaluable(source, " ".join(notes))
+
+    evaluated = []
+
+    for attempt in attempts:
+        ranked = rank_candidates(
+            attempt["extracted"]["bits"],
+            candidates,
+            nbits=PAYLOAD_BITS,
+        )
+        decision = watermark_decide(
+            ranked,
+            n_attempts=len(attempts),
+            coherence=attempt["extracted"]["coherence"],
+        )
+        evaluated.append((attempt, ranked, decision))
+
+    evaluated.sort(
+        key=lambda item: (
+            item[2]["status"] == "ATTRIBUTED",
+            -item[2]["p_value"],
+            item[2]["bra"],
+        ),
+        reverse=True,
     )
 
-    decision = watermark_decide(
-        ranked,
-        n_attempts=1,
-        coherence=extracted["coherence"],
-    )
+    attempt, ranked, decision = evaluated[0]
 
     by_recipient = {
         copy.recipient_id: copy
@@ -329,13 +388,25 @@ def _evaluate_source(source, copies, image_bgr):
         "UNKNOWN_IMAGE": "no_match",
     }
 
-    notes = [decision.get("message", "")]
+    notes = [
+        decision.get("message", ""),
+        f"Selected extraction method: {attempt['method']}.",
+    ]
+
+    if direct_error:
+        notes.append(f"Direct extraction: {direct_error}")
+
+    if not alignment_result["ok"]:
+        notes.append(
+            f"Alignment unavailable: {alignment_result['reason']}"
+        )
+
     notes.extend(
         f"Copy {item['copy_id']} rejected: {item['reason']}"
         for item in rejected
     )
 
-    return SourceEvidence(
+    evidence = SourceEvidence(
         source_id=source.id,
         source_title=source.title,
         scheme=WM_VERSION,
@@ -349,6 +420,11 @@ def _evaluate_source(source, copies, image_bgr):
         notes=notes,
     )
 
+    evidence.notes.append(
+        f"Extraction attempts: {len(attempts)}."
+    )
+
+    return evidence
 
 def decide(evidences, exact_hits):
     if len(exact_hits) > 1:
@@ -501,7 +577,7 @@ def run_investigation(
             )
         else:
             evidences.append(
-                _evaluate_source(source, copies, image_bgr)
+                _evaluate_source(source, copies, image_bgr, storage)
             )
 
     decision = decide(
