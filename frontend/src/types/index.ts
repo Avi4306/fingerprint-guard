@@ -186,6 +186,14 @@ export interface InvestigationDetail extends InvestigationSummary {
     disclaimer?: string;
     requires_review?: boolean;
     reason?: string;
+    matched_copy?: {
+      copy_id: string;
+      source_title: string;
+      recipient_name: string;
+      recipient_reference: string;
+      scheme: string;
+      created_at: string;
+    } | null;
     sources?: unknown[];
     [key: string]: unknown;
   };

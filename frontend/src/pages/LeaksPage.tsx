@@ -108,6 +108,7 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
   const sources = (detail.result.sources ?? []) as SourceRow[];
   const disclaimer = typeof detail.result.disclaimer === "string" ? detail.result.disclaimer : FALLBACK_DISCLAIMER;
   const reason = typeof detail.result.reason === "string" ? detail.result.reason : null;
+  const matchedCopy = detail.result.matched_copy;
 
   return (
     <div className="space-y-4">
@@ -123,6 +124,19 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
           </div>
         </div>
         {reason && <p className="text-sm text-slate-700">{reason}</p>}
+        {matchedCopy && (detail.verdict === "exact_copy_match" || detail.verdict === "probable_source") && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3">
+            <h2 className="text-sm font-semibold text-emerald-950">Matched copy details</h2>
+            <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">
+              <div><dt className="text-xs text-slate-500">Recipient</dt><dd className="font-medium">{matchedCopy.recipient_name}</dd></div>
+              <div><dt className="text-xs text-slate-500">Recipient reference</dt><dd>{matchedCopy.recipient_reference}</dd></div>
+              <div><dt className="text-xs text-slate-500">Source image</dt><dd>{matchedCopy.source_title}</dd></div>
+              <div><dt className="text-xs text-slate-500">Fingerprint scheme</dt><dd>{matchedCopy.scheme}</dd></div>
+              <div><dt className="text-xs text-slate-500">Copy created</dt><dd>{formatDate(matchedCopy.created_at)}</dd></div>
+              <div><dt className="text-xs text-slate-500">Copy ID</dt><dd className="break-all font-mono text-xs">{matchedCopy.copy_id}</dd></div>
+            </dl>
+          </div>
+        )}
         {detail.copy_id && (
           <p className="text-sm">
             Matched copy: <span className="font-mono text-xs">{detail.copy_id}</span>

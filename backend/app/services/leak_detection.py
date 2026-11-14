@@ -476,6 +476,19 @@ def run_investigation(
 
     decision = decide(evidences, [(c.id, c.source_id) for c in exact_copies])
 
+    matched_copy = None
+    if decision.copy_id:
+        copy = db.get(FingerprintCopy, decision.copy_id)
+        if copy is not None:
+            matched_copy = {
+                "copy_id": copy.id,
+                "source_title": copy.source.title,
+                "recipient_name": copy.recipient.display_name,
+                "recipient_reference": copy.recipient.reference,
+                "scheme": copy.scheme,
+                "created_at": copy.created_at.isoformat(),
+            }
+
     investigation_id = new_uuid()
     storage_key = f"investigations/{investigation_id}.{info.extension}"
     storage.put(storage_key, data)
@@ -484,6 +497,7 @@ def run_investigation(
         "reasons": decision.reasons,
         "disclaimer": DISCLAIMER,
         "requires_review": True,
+        "matched_copy": matched_copy,
         "exact_check": exact_meta,
         "sources": [asdict(e) for e in evidences],
         "sources_truncated": sources_truncated,
