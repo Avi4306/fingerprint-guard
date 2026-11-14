@@ -20,7 +20,7 @@ from leakproof.config import PAYLOAD_BITS, WM_DELTA, WM_VERSION
 from leakproof.modules import crypto
 from leakproof.modules.alignment import align
 from leakproof.modules.watermark import extract_watermark, rank_candidates, decide as watermark_decide
-
+from leakproof.modules.correlation import correlate, decide_corr
 
 VERDICT_EXACT = "exact_copy_match"
 VERDICT_PROBABLE = "probable_source"
@@ -49,6 +49,7 @@ class SourceEvidence:
     best_copy_id: str | None
     ranked: list[dict]
     notes: list[str] = field(default_factory=list)
+    correlation: dict | None = Non
 
 
 @dataclass(frozen=True)
@@ -324,14 +325,47 @@ def _evaluate_source(source, copies, image_bgr, storage):
                 f"Aligned extraction failed: {exc}"
             )
 
-    if not attempts:
-        notes = [
-            direct_error or "Direct extraction failed.",
-            alignment_result.get("reason", "Alignment failed."),
-        ]
-        return _not_evaluable(source, " ".join(notes))
+        if not attempts:
+            notes = [
+                direct_error or "Direct extraction failed.",
+                alignment_result.get("reason", "Alignment failed."),
+            ]
+            return _not_evaluable(source, " ".join(notes))
 
-    evaluated = []
+        correlation_result = None
+        correlation_decision = None
+        correlation_error = None
+
+        if alignment_result["ok"]:
+            issued_images = {}
+
+            for copy in verified:
+                try:
+                    copy_data = storage.get(copy.storage_key)
+                    copy_raster = decode_raster(copy_data)
+                    copy_bgr = cv2.cvtColor(
+                        copy_raster.rgb,
+                        cv2.COLOR_RGB2BGR,
+                    )
+                    issued_images[copy.recipient_id] = copy_bgr
+                except (FileNotFoundError, ValueError, cv2.error) as exc:
+                    correlation_error = (
+                        f"Could not load issued copy {copy.id}: {exc}"
+                    )
+
+            if issued_images:
+                try:
+                    correlation_result = correlate(
+                        alignment_result["warped"],
+                        alignment_result["mask"],
+                        original_bgr,
+                        issued_images,
+                    )
+                    correlation_decision = decide_corr(correlation_result)
+                except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
+                    correlation_error = f"Correlation failed: {exc}"
+
+        evaluated = []
 
     for attempt in attempts:
         ranked = rank_candidates(
@@ -401,10 +435,34 @@ def _evaluate_source(source, copies, image_bgr, storage):
             f"Alignment unavailable: {alignment_result['reason']}"
         )
 
+    if correlation_error:
+        notes.append(correlation_error)
+
+    if correlation_decision:
+        notes.append(
+            f"Correlation status: {correlation_decision['status']}."
+        )
+
     notes.extend(
         f"Copy {item['copy_id']} rejected: {item['reason']}"
         for item in rejected
     )
+
+    correlation_output = None
+
+    if correlation_result is not None:
+        correlation_output = {
+            "ok": correlation_result.get("ok", False),
+            "reason": correlation_result.get("reason"),
+            "decision": correlation_decision,
+            "best": correlation_result.get("best"),
+            "ranked": correlation_result.get("ranked", []),
+            "z_gap": correlation_result.get("z_gap"),
+            "ratio_gap": correlation_result.get("ratio_gap"),
+            "blur_sigma_work": correlation_result.get("blur_sigma_work"),
+            "work_scale": correlation_result.get("work_scale"),
+            "samples": correlation_result.get("samples"),
+        }
 
     evidence = SourceEvidence(
         source_id=source.id,
@@ -418,6 +476,7 @@ def _evaluate_source(source, copies, image_bgr, storage):
         best_copy_id=best["copy_id"] if best else None,
         ranked=ranked_output,
         notes=notes,
+        correlation=correlation_output,
     )
 
     evidence.notes.append(
@@ -425,7 +484,6 @@ def _evaluate_source(source, copies, image_bgr, storage):
     )
 
     return evidence
-
 def decide(evidences, exact_hits):
     if len(exact_hits) > 1:
         return Decision(
@@ -465,6 +523,69 @@ def decide(evidences, exact_hits):
 
     if len(matches) == 1:
         evidence = matches[0]
+        correlation = evidence.correlation or {}
+        corr_decision = correlation.get("decision") or {}
+
+        corr_status = corr_decision.get("status")
+        corr_recipient = corr_decision.get("recipient_id")
+
+        blind_recipient = None
+
+        if evidence.outcome == "match" and evidence.ranked:
+            blind_recipient = evidence.ranked[0].get("recipient_id")
+
+        if corr_status == "ATTRIBUTED":
+            if blind_recipient is None:
+                return Decision(
+                    VERDICT_INCONCLUSIVE,
+                    None,
+                    None,
+                    0.0,
+                    [
+                        "Correlation identified a recipient, but blind watermark evidence did not independently attribute one.",
+                        "Both attribution signals must independently support the same recipient.",
+                    ],
+                )
+            if blind_recipient != corr_recipient:
+                return Decision(
+                    VERDICT_INCONCLUSIVE,
+                    None,
+                    None,
+                    0.0,
+                    [
+                        "Blind watermark and informed correlation identified different recipients.",
+                        "Conflicting attribution evidence requires human investigation.",
+                    ],
+                )
+
+            correlation_copy = next(
+                (
+                    item for item in evidence.ranked
+                    if item.get("recipient_id") == corr_recipient
+                ),
+                None,
+            )
+
+            if correlation_copy is None:
+                return Decision(
+                    VERDICT_INCONCLUSIVE,
+                    None,
+                    None,
+                    0.0,
+                    ["Correlation attribution could not be matched to a registered copy."],
+                )
+
+        elif corr_status == "AMBIGUOUS":
+            return Decision(
+                VERDICT_INCONCLUSIVE,
+                None,
+                None,
+                0.0,
+                [
+                    "Correlation detected overlapping recipient patterns.",
+                    "The recipient cannot be uniquely identified.",
+                ],
+            )
 
         return Decision(
             VERDICT_PROBABLE,
@@ -472,12 +593,12 @@ def decide(evidences, exact_hits):
             evidence.best_copy_id,
             evidence.confidence,
             [
-                "LeakProof identified one registered recipient fingerprint.",
+                "LeakProof identified one registered recipient fingerprint using blind watermark evidence.",
                 "The statistical attribution thresholds were satisfied.",
+                "Correlation evidence was recorded independently and did not contradict the blind result.",
                 "This result requires independent human review.",
             ],
         )
-
     if len(matches) > 1:
         return Decision(
             VERDICT_INCONCLUSIVE,
