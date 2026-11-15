@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -76,3 +76,58 @@ def get_investigation(
         raise HTTPException(status_code=404, detail="Investigation not found")
 
     return investigation
+@router.get(
+    "/investigations/{investigation_id}/visuals/{visual_name}",
+)
+def get_investigation_visual(
+    investigation_id: str,
+    visual_name: str,
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+    user: User = Depends(require_role(INVESTIGATOR)),
+):
+    investigation = db.get(Investigation, investigation_id)
+
+    if investigation is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Investigation not found",
+        )
+
+    visual_evidence = (
+        investigation.result or {}
+    ).get("visual_evidence", {})
+
+    images = visual_evidence.get("images", {})
+    image_entry = images.get(visual_name)
+
+    if not image_entry:
+        raise HTTPException(
+            status_code=404,
+            detail="Visual evidence not found",
+        )
+
+    storage_key = image_entry.get("storage_key")
+
+    if not storage_key:
+        raise HTTPException(
+            status_code=404,
+            detail="Visual evidence storage reference not found",
+        )
+
+    try:
+        image_data = storage.get(storage_key)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Visual evidence file is missing",
+        ) from exc
+
+    return Response(
+        content=image_data,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

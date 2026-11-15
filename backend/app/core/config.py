@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     app_name: str = "Fingerprint Guard"
     database_url: str = "sqlite:///./data/app.db"
     storage_root: Path = Path("./data/storage")
-    max_upload_bytes: int = 15 * 1024 * 1024
+    max_upload_bytes: int = 100 * 1024 * 1024
     cors_origins: list[str] = ["http://localhost:5173"]
 
     watermark_secret: str = ""

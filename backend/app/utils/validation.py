@@ -30,6 +30,7 @@ class ImageInfo:
     height: int
 
 
+
 def inspect_image(data: bytes, max_bytes: int) -> ImageInfo:
     """Validate raw upload bytes. Checks size, real image content, format, dimensions and pixel count."""
     if not data:
@@ -40,23 +41,43 @@ def inspect_image(data: bytes, max_bytes: int) -> ImageInfo:
     try:
         with Image.open(BytesIO(data)) as probe:
             fmt = probe.format or ""
-            oriented = ImageOps.exif_transpose(probe)
-            width, height = oriented.size
             probe.verify()
-    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+
+        if fmt not in ALLOWED_FORMATS:
+            raise ImageValidationError(
+                f"Unsupported image format: {fmt or 'unknown'}. Use PNG, JPEG or WebP"
+            )
+
+        with Image.open(BytesIO(data)) as image:
+            oriented = ImageOps.exif_transpose(image)
+            width, height = oriented.size
+
+    except ImageValidationError:
+        raise
+    except (
+        OSError,
+        SyntaxError,
+        ValueError,
+        RuntimeError,
+        Image.DecompressionBombError,
+    ) as exc:
         raise ImageValidationError("File is not a readable image") from exc
 
-    if fmt not in ALLOWED_FORMATS:
-        raise ImageValidationError(
-            f"Unsupported image format: {fmt or 'unknown'}. Use PNG, JPEG or WebP"
-        )
     if width <= 0 or height <= 0 or width > MAX_DIMENSION or height > MAX_DIMENSION:
         raise ImageValidationError(f"Image dimensions must be at most {MAX_DIMENSION}px per side")
+
     if width * height > MAX_PIXELS:
         raise ImageValidationError("Image has too many pixels")
 
     extension, mime_type = ALLOWED_FORMATS[fmt]
-    return ImageInfo(format=fmt, extension=extension, mime_type=mime_type, width=width, height=height)
+
+    return ImageInfo(
+        format=fmt,
+        extension=extension,
+        mime_type=mime_type,
+        width=width,
+        height=height,
+    )
 
 
 def sanitize_filename(name: str) -> str:

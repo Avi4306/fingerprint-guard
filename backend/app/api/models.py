@@ -19,7 +19,7 @@ def model_status():
         kind="local",
         usable=True,
         engine=WM_VERSION,
-        checkpoint_path=str(PATHS.keys),
+        checkpoint_path=str(PATHS.keys_dir),
         message_bits=PAYLOAD_BITS,
         train_steps=None,
         val_ber=None,

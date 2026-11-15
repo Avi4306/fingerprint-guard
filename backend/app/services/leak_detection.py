@@ -52,7 +52,7 @@ class SourceEvidence:
     best_copy_id: str | None
     ranked: list[dict]
     notes: list[str] = field(default_factory=list)
-    correlation: dict | None = Non
+    correlation: dict | None = None
 
 
 @dataclass(frozen=True)
