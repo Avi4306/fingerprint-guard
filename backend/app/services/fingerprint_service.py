@@ -72,9 +72,15 @@ def embed_copies(
     ).all()
 
     existing = {copy.recipient_id: copy for copy in existing_rows}
-    pending = [r for r in recipients if r.id not in existing]
+    legacy = {
+        copy.recipient_id: copy
+        for copy in existing_rows
+        if copy.scheme != WM_VERSION or not isinstance(copy.issuance_record, dict)
+    }
+    pending = [r for r in recipients if r.id not in existing or r.id in legacy]
 
     created = {}
+    reissued: set[str] = set()
 
     if pending:
         _init_keys()
@@ -92,9 +98,27 @@ def embed_copies(
         private_key = crypto.load_private_key(PATHS.private_key)
 
         written = []
+        archived = []
+        replaced_storage_keys = []
 
         try:
             for recipient in pending:
+                existing_copy = legacy.get(recipient.id)
+                archived_key = None
+                if existing_copy and existing_copy.storage_key:
+                    try:
+                        old_bytes = storage.get(existing_copy.storage_key)
+                    except FileNotFoundError as exc:
+                        raise WatermarkError(
+                            f"Cannot upgrade legacy copy {existing_copy.id}: its stored image is missing."
+                        ) from exc
+                    archived_key = (
+                        f"legacy-copies/{existing_copy.id}-"
+                        f"{_sha256(old_bytes)[:12]}.png"
+                    )
+                    storage.put(archived_key, old_bytes)
+                    archived.append(archived_key)
+
                 fingerprint = generate_fingerprint(
                     recipient.id,
                     source.id,
@@ -128,11 +152,17 @@ def embed_copies(
                     raise WatermarkError("Could not encode watermarked image")
 
                 copy_bytes = buffer.tobytes()
-                copy_id = new_uuid()
-                storage_key = f"copies/{copy_id}.png"
+                copy_id = existing_copy.id if existing_copy else new_uuid()
+                storage_key = (
+                    f"copies/{copy_id}-{new_uuid()}.png"
+                    if existing_copy
+                    else f"copies/{copy_id}.png"
+                )
 
                 storage.put(storage_key, copy_bytes)
                 written.append(storage_key)
+                if existing_copy and existing_copy.storage_key:
+                    replaced_storage_keys.append(existing_copy.storage_key)
 
                 record = {
                     "image_id": source.id,
@@ -140,7 +170,7 @@ def embed_copies(
                     "fingerprint": fingerprint,
                     "image_hash": source.sha256,
                     "copy_hash": _sha256(copy_bytes),
-                    "copy_file": f"{copy_id}.png",
+                    "copy_file": storage_key.rsplit("/", 1)[-1],
                     "timestamp": _now(),
                     "schema_version": 2,
                     "algorithms": ALGORITHMS,
@@ -159,18 +189,30 @@ def embed_copies(
                                         marked.astype(np.float64)) ** 2)), 1e-12)
                 )
 
-                copy = FingerprintCopy(
-                    id=copy_id,
-                    source=source,
-                    recipient=recipient,
-                    status="ready",
-                    payload_bits=fingerprint,
-                    scheme="dct-qim-v3",
-                    recipient_index=None,
-                    psnr_db=score,
-                    storage_key=storage_key,
-                    issuance_record=signed_record,
-                )
+                if existing_copy:
+                    copy = existing_copy
+                    copy.status = "ready"
+                    copy.payload_bits = fingerprint
+                    copy.scheme = WM_VERSION
+                    copy.recipient_index = None
+                    copy.psnr_db = score
+                    copy.storage_key = storage_key
+                    copy.issuance_record = signed_record
+                    copy.created_at = datetime.now(timezone.utc)
+                    reissued.add(recipient.id)
+                else:
+                    copy = FingerprintCopy(
+                        id=copy_id,
+                        source=source,
+                        recipient=recipient,
+                        status="ready",
+                        payload_bits=fingerprint,
+                        scheme=WM_VERSION,
+                        recipient_index=None,
+                        psnr_db=score,
+                        storage_key=storage_key,
+                        issuance_record=signed_record,
+                    )
 
                 db.add(copy)
                 created[recipient.id] = copy
@@ -180,7 +222,10 @@ def embed_copies(
                     action="fingerprint.embed",
                     entity_type="source_image",
                     entity_id=source.id,
-                    summary=f"Generated {len(created)} DCT-QIM copies of '{source.title}'",
+                    summary=(
+                        f"Created {len(created) - len(reissued)} DCT-QIM copies and "
+                        f"upgraded {len(reissued)} legacy copies of '{source.title}'"
+                    ),
                     actor=actor,
                 )
             )
@@ -191,15 +236,27 @@ def embed_copies(
             db.rollback()
             for key in written:
                 storage.delete(key)
+            for key in archived:
+                storage.delete(key)
             raise
+
+        for key in replaced_storage_keys:
+            try:
+                storage.delete(key)
+            except Exception:
+                pass
 
     outcomes = []
 
     for recipient in recipients:
         if recipient.id in created:
-            outcomes.append(
-                EmbedOutcome(recipient, created[recipient.id], True, None)
+            reason = (
+                "Reissued as a signed DCT-QIM copy. Download and redistribute this replacement; "
+                "previously downloaded legacy files are unchanged."
+                if recipient.id in reissued
+                else None
             )
+            outcomes.append(EmbedOutcome(recipient, created[recipient.id], True, reason))
         else:
             outcomes.append(
                 EmbedOutcome(

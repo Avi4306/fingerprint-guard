@@ -16,6 +16,7 @@ from app.services.storage import StorageBackend
 from app.utils.ids import new_uuid
 from app.utils.imaging import decode_raster
 from app.utils.validation import inspect_image
+from app.services.visual_retrieval import rank_visual_sources
 
 from leakproof.config import PAYLOAD_BITS, WM_DELTA, WM_VERSION
 from leakproof.modules import crypto
@@ -34,7 +35,7 @@ VERDICT_NO_MATCH = "no_match"
 NOT_EVALUABLE = "not_evaluable"
 
 DISCLAIMER = (
-    "Detection confidence is evidence, not proof of identity or wrongdoing. "
+    "Detection confidence is evidence, not proof of identity or wrong doing. "
     "Confirm independently before taking any action against anyone."
 )
 
@@ -691,8 +692,31 @@ def run_investigation(
             cv2.COLOR_RGB2BGR,
         )
 
-    evidences = []
+    visual_candidates = []
+    if within_limit:
+        for source, _copies in sources:
+            try:
+                visual_candidates.append((source, storage.get(source.storage_key)))
+            except FileNotFoundError:
+                continue
+    visual_retrieval = (
+        rank_visual_sources(raster.rgb, visual_candidates)
+        if within_limit
+        else {
+            "status": "not_evaluated",
+            "model": "torchvision-resnet18-imagenet1k-v1",
+            "reason": "Image exceeded the processing pixel limit.",
+            "matches": [],
+        }
+    )
 
+    selected_source_ids = {
+        match["source_id"]
+        for match in visual_retrieval.get("matches", [])
+        if match.get("selected")
+    }
+
+    evidences = []
     for source, copies in sources:
         if not within_limit:
             evidences.append(
@@ -701,15 +725,54 @@ def run_investigation(
                     f"Image has {info.width * info.height:,} pixels; limit is {pixel_limit:,}.",
                 )
             )
-        else:
+        elif source.id in selected_source_ids:
+            # Watermark and recipient-copy analysis runs only for AI-selected sources.
             evidences.append(
                 _evaluate_source(source, copies, image_bgr, storage)
             )
+        else:
+            reason = visual_retrieval.get("reason")
+            if not reason:
+                reason = "AI visual source matching did not select this source; its recipient copies were not checked."
+            evidences.append(_not_evaluable(source, reason))
 
     decision = decide(
         evidences,
         exact_copies,
     )
+    if decision.verdict == VERDICT_INCONCLUSIVE and not any(
+        evidence.outcome != NOT_EVALUABLE for evidence in evidences
+    ):
+        if not within_limit:
+            reasons = ["Image exceeded the pixel limit; source matching and watermark attribution were not run."]
+        elif visual_retrieval.get("status") != "completed":
+            reasons = [
+                "AI visual source matching was unavailable, so recipient-copy attribution was not run.",
+                str(visual_retrieval.get("reason", "Check the local ResNet model configuration.")),
+            ]
+        elif not selected_source_ids:
+            reasons = [
+                "AI visual matching did not find a source above the configured threshold. No recipient copies were checked.",
+                "Use a less-cropped or higher-quality image, or calibrate the source similarity threshold for this image set.",
+            ]
+        elif any(
+            copy.scheme != WM_VERSION or not isinstance(copy.issuance_record, dict)
+            for _source, copies in sources
+            for copy in copies
+        ):
+            reasons = [
+                "The source matched, but its registered copies use a legacy fingerprint format without signed issuance records.",
+                "On Images & copies, select those recipients and use Create / upgrade. Distribute the replacement files; previously downloaded legacy copies are unchanged.",
+            ]
+        else:
+            reasons = decision.reasons
+        decision = Decision(
+            decision.verdict,
+            decision.source_id,
+            decision.copy_id,
+            decision.confidence,
+            reasons,
+        )
 
     matched_copy = None
 
@@ -998,6 +1061,7 @@ def run_investigation(
         "exact_check": exact_meta,
         "sources": [asdict(evidence) for evidence in evidences],
         "sources_truncated": sources_truncated,
+        "ai_visual_retrieval": visual_retrieval,
         "pixel_limit": pixel_limit,
         "image_pixels": info.width * info.height,
         "watermark_version": WM_VERSION,
