@@ -183,6 +183,7 @@ export interface InvestigationDetail extends InvestigationSummary {
   height: number;
   created_by: string | null;
   result: {
+    visual_evidence?: VisualEvidence;
     disclaimer?: string;
     requires_review?: boolean;
     reason?: string;
@@ -197,4 +198,11 @@ export interface InvestigationDetail extends InvestigationSummary {
     sources?: unknown[];
     [key: string]: unknown;
   };
+}
+export interface VisualEvidence {
+  status: string;
+  reason?: string;
+  images: Record<string, {
+    storage_key: string;
+  }>;
 }

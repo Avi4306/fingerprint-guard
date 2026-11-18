@@ -36,24 +36,25 @@ async def upload_image(
 ):
     # Read one byte past the limit so oversized files are detected without loading unbounded data.
     data = await file.read(settings.max_upload_bytes + 1)
+    clean_title = title.strip()
+    if not clean_title:
+        raise HTTPException(status_code=422, detail="Title cannot be empty")
     try:
         return create_source_image(
-            db=db,
-            storage=storage,
-            data=data,
-            original_filename=file.filename or "upload",
-            title=title.strip(),
-            description=description.strip(),
-            tags=parse_tags(tags),
-            max_bytes=settings.max_upload_bytes,
-            actor=user.username,
-        )
+                db=db,
+                storage=storage,
+                data=data,
+                original_filename=file.filename or "upload",
+                title=clean_title,
+                description=description.strip(),
+                tags=parse_tags(tags),
+                max_bytes=settings.max_upload_bytes,
+                actor=user.username,
+            )
     except ImageValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except DuplicateImageError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
 @router.get("", response_model=list[ImageOut])
 def list_images(
     limit: int = Query(50, ge=1, le=200),

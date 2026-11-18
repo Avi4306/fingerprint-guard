@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { DropZone, Notice, VerdictBadge } from "../components/ui";
 import { useAsync } from "../hooks/useAsync";
-import { ApiError, apiGet, apiUpload } from "../services/api";
+import { ApiError, apiGet, apiUpload, fetchBlobUrl } from "../services/api";
 import type { InvestigationDetail, InvestigationSummary } from "../types";
 import { fixed, formatDate, percent } from "../utils/format";
 
@@ -103,7 +103,92 @@ function NewInvestigation({ onCreated }: { onCreated: (d: InvestigationDetail) =
     </section>
   );
 }
+function VisualEvidenceGallery({ detail }: { detail: InvestigationDetail }) {
+  const evidence = detail.result.visual_evidence;
+  const [images, setImages] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    let cancelled = false;
+    const urls: string[] = [];
+
+    setImages({});
+    setError(null);
+
+    if (!evidence || evidence.status !== "completed") {
+      return () => {};
+    }
+
+    const loadImages = async () => {
+      const loaded: Record<string, string> = {};
+
+      for (const name of Object.keys(evidence.images ?? {})) {
+        try {
+          const url = await fetchBlobUrl(
+            `/investigations/${detail.id}/visuals/${encodeURIComponent(name)}`
+          );
+
+          urls.push(url);
+          loaded[name] = url;
+        } catch {
+          if (!cancelled) {
+            setError("Some visual evidence could not be loaded.");
+          }
+        }
+      }
+
+      if (!cancelled) {
+        setImages(loaded);
+      }
+    };
+
+    void loadImages();
+
+    return () => {
+      cancelled = true;
+      urls.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, [detail.id, evidence]);
+
+  if (!evidence) return null;
+
+  return (
+    <section className="card space-y-3">
+      <h2 className="font-semibold">Visual evidence</h2>
+
+      {evidence.status !== "completed" && (
+        <p className="text-sm text-slate-500">
+          Visual evidence: {evidence.status}
+          {evidence.reason ? ` — ${evidence.reason}` : ""}
+        </p>
+      )}
+
+      {error && <Notice tone="error">{error}</Notice>}
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        {Object.entries(images).map(([name, url]) => (
+          <div key={name} className="space-y-2">
+            <h3 className="text-sm font-medium capitalize">
+              {name.replace("/_/g", " ")}
+            </h3>
+            <a href={url} target="_blank" rel="noreferrer">
+              <img
+                src={url}
+                alt={`Investigation visual: ${name}`}
+                className="w-full rounded-lg border border-slate-200"
+                loading="lazy"
+              />
+            </a>
+          </div>
+        ))}
+      </div>
+
+      {evidence.status === "completed" && Object.keys(images).length === 0 && !error && (
+        <p className="text-sm text-slate-500">Loading visual evidence…</p>
+      )}
+    </section>
+  );
+}
 function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
   const sources = (detail.result.sources ?? []) as SourceRow[];
   const disclaimer = typeof detail.result.disclaimer === "string" ? detail.result.disclaimer : FALLBACK_DISCLAIMER;
@@ -151,8 +236,9 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
           <div className="col-span-2 sm:col-span-4"><dt>File SHA-256</dt><dd className="break-all font-mono text-slate-700">{detail.file_sha256}</dd></div>
         </dl>
       </section>
-
+      <VisualEvidenceGallery detail={detail} />
       {sources.length > 0 && (
+
         <section className="card overflow-x-auto">
           <h2 className="font-semibold">Evidence per source image</h2>
           <table className="mt-3 min-w-full divide-y divide-slate-100">

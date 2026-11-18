@@ -9,10 +9,9 @@ WORKDIR /app
 RUN useradd --create-home --uid 10001 appuser
 
 COPY requirements.txt .
-# CPU-only PyTorch keeps the image much smaller than the default CUDA build.
-RUN pip install torch --index-url https://download.pytorch.org/whl/cpu \
+# CPU-only PyTorch and torchvision.
+RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu \
  && pip install -r requirements.txt
-
 COPY . .
 RUN mkdir -p /app/data && chown -R appuser:appuser /app/data
 
