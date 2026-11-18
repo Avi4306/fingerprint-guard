@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -9,8 +11,10 @@ from app.database.session import get_db
 from app.schemas.schemas import InvestigationDetail, InvestigationSummary
 from app.services.auth import INVESTIGATOR
 from app.services.leak_detection import run_investigation
+from app.services.investigation_report import generate_investigation_report
 from app.services.storage import StorageBackend, get_storage
 from app.utils.validation import ImageValidationError, sanitize_filename
+from leakproof.modules.report import REPORT_SECTIONS
 
 router = APIRouter(
     tags=["investigations"],
@@ -23,14 +27,14 @@ router = APIRouter(
     status_code=201,
     dependencies=[Depends(limit_for_user("detect", lambda: settings.detect_rate_limit))],
 )
-async def detect_leak(
+def detect_leak(
     file: UploadFile = File(...),
     user: User = Depends(require_role(INVESTIGATOR)),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage),
 ):
     """Run a leak investigation. The verdict is evidence for human review, not an accusation."""
-    data = await file.read(settings.max_upload_bytes + 1)
+    data = file.file.read(settings.max_upload_bytes + 1)
 
     if len(data) > settings.max_upload_bytes:
         raise HTTPException(
@@ -59,6 +63,7 @@ async def detect_leak(
 def list_investigations(
     limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
+    _user: User = Depends(require_role(INVESTIGATOR)),
 ):
     return db.scalars(
         select(Investigation).order_by(Investigation.created_at.desc()).limit(limit)
@@ -69,6 +74,7 @@ def list_investigations(
 def get_investigation(
     investigation_id: str,
     db: Session = Depends(get_db),
+    _user: User = Depends(require_role(INVESTIGATOR)),
 ):
     investigation = db.get(Investigation, investigation_id)
 
@@ -76,6 +82,53 @@ def get_investigation(
         raise HTTPException(status_code=404, detail="Investigation not found")
 
     return investigation
+
+
+@router.get("/investigations/{investigation_id}/report")
+def download_investigation_report(
+    investigation_id: str,
+    detail: Literal["detailed", "concise"] = Query("detailed"),
+    sections: list[str] | None = Query(None),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+    _user: User = Depends(require_role(INVESTIGATOR)),
+):
+    investigation = db.get(Investigation, investigation_id)
+    if investigation is None:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+
+    selected_sections = sections if sections is not None else list(REPORT_SECTIONS)
+    unknown = sorted(set(selected_sections) - set(REPORT_SECTIONS))
+    if unknown:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown report sections: {', '.join(unknown)}",
+        )
+    if not selected_sections:
+        raise HTTPException(status_code=422, detail="Select at least one report section")
+
+    try:
+        pdf = generate_investigation_report(
+            investigation,
+            db,
+            storage,
+            sections=selected_sections,
+            concise=detail == "concise",
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="investigation-{investigation.id}.pdf"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @router.get(
     "/investigations/{investigation_id}/visuals/{visual_name}",
 )

@@ -51,6 +51,12 @@ export interface FingerprintCopy {
   scheme: string;
   payload_length: number;
   psnr_db: number | null;
+  embedding_visuals: {
+    threshold: number;
+    amplification: number;
+    note: string;
+    images: Record<string, string>;
+  };
   created_at: string;
 }
 
@@ -114,13 +120,23 @@ export interface LevelResult {
   level: number;
   label: string;
   trials: number;
-  mean_ber: number;
+  valid_trials: number;
+  mean_ber: number | null;
   recovery_rate: number;
   detection_rate: number;
-  mean_confidence: number;
+  mean_confidence: number | null;
+  direct_valid_trials: number;
+  direct_mean_ber: number | null;
+  direct_recovery_rate: number | null;
+  direct_detection_rate: number | null;
+  direct_mean_confidence: number | null;
   mean_psnr_db: number | null;
   mean_runtime_ms: number;
   errors: number;
+  direct_errors: number;
+  alignment_failures: number;
+  extraction_failures: number;
+  payload_mismatches: number;
 }
 
 export interface AttackResult {
@@ -137,15 +153,25 @@ export interface RobustnessReport {
   payload_bits: number;
   trials: number;
   detection_threshold: number;
-  baseline_ber: number;
-  baseline_detected: boolean;
-  unmarked_original_ber: number;
-  false_positive: boolean;
+  runtime_ms: number;
+  estimated_pixel_work: number;
+  baseline_ber: number | null;
+  baseline_detected: boolean | null;
+  baseline_failure_stage: string | null;
+  unmarked_original_ber: number | null;
+  unmarked_failure_stage: string | null;
+  false_positive: boolean | null;
   false_attribution_rate: number | null;
   other_copies_tested: number;
+  other_copy_extraction_failures: number;
+  valid_attack_trials: number;
+  alignment_successes: number;
+  alignment_failures: number;
+  extraction_failures: number;
+  payload_mismatches: number;
   overall_recovery_rate: number;
   overall_detection_rate: number;
-  mean_ber: number;
+  mean_ber: number | null;
   attacks: AttackResult[];
 }
 
@@ -177,6 +203,14 @@ export interface InvestigationSummary {
   engine: string;
 }
 
+export interface VisualSourceMatch {
+  source_id: string;
+  source_title: string;
+  similarity: number;
+  selected?: boolean;
+  inliers?: number;
+}
+
 export interface InvestigationDetail extends InvestigationSummary {
   file_sha256: string;
   width: number;
@@ -187,11 +221,15 @@ export interface InvestigationDetail extends InvestigationSummary {
     ai_visual_retrieval?: {
       status: string;
       model?: string;
-      score_type?: string;
-      threshold?: number;
+      primary_method?: string | null;
+      methods?: Record<string, VisualSourceMatch[]>;
+      thresholds?: Record<string, number>;
+      threshold_calibrated?: Record<string, boolean>;
+      score_types?: Record<string, string>;
+      errors?: Record<string, string>;
       note?: string;
       reason?: string;
-      matches?: { source_id: string; source_title: string; similarity: number; selected?: boolean }[];
+      matches?: VisualSourceMatch[];
     };
     disclaimer?: string;
     requires_review?: boolean;

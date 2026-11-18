@@ -18,7 +18,12 @@ from app.utils.ids import new_uuid
 from leakproof.config import PATHS, WM_DELTA, WM_VERSION, PAYLOAD_BITS
 from leakproof.modules import crypto
 from leakproof.modules.fingerprint import generate_fingerprint, load_or_create_secret
-from leakproof.modules.watermark import embed_watermark, extract_watermark, capacity_ok
+from leakproof.modules.watermark import (
+    embed_watermark,
+    embedding_change_visuals,
+    extract_watermark,
+    capacity_ok,
+)
 
 
 class WatermarkError(Exception):
@@ -56,6 +61,45 @@ def _init_keys():
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _store_embedding_visuals(
+    *,
+    storage: StorageBackend,
+    copy_id: str,
+    source_key: str,
+    copy_key: str,
+    original: np.ndarray,
+    watermarked: np.ndarray,
+    written: list[str],
+) -> dict:
+    maps = embedding_change_visuals(original, watermarked)
+    visual_id = new_uuid()
+    root = f"embedding-visuals/{copy_id}/{visual_id}"
+    images = {
+        "original": source_key,
+        "watermarked": copy_key,
+    }
+
+    for name, image in maps.items():
+        ok, buffer = cv2.imencode(".png", image)
+        if not ok:
+            raise WatermarkError(f"Could not encode embedding visualization: {name}")
+        key = f"{root}/{name}.png"
+        storage.put(key, buffer.tobytes())
+        written.append(key)
+        images[name] = key
+
+    return {
+        "threshold": 1,
+        "amplification": 8,
+        "images": images,
+        "note": (
+            "The maps show spatial pixel differences after DCT-QIM embedding. "
+            "They do not expose DCT coefficients or show that every changed pixel "
+            "independently carries a watermark bit."
+        ),
+    }
 
 
 def embed_copies(
@@ -161,6 +205,15 @@ def embed_copies(
 
                 storage.put(storage_key, copy_bytes)
                 written.append(storage_key)
+                embedding_visuals = _store_embedding_visuals(
+                    storage=storage,
+                    copy_id=copy_id,
+                    source_key=source.storage_key,
+                    copy_key=storage_key,
+                    original=original,
+                    watermarked=marked,
+                    written=written,
+                )
                 if existing_copy and existing_copy.storage_key:
                     replaced_storage_keys.append(existing_copy.storage_key)
 
@@ -179,6 +232,7 @@ def embed_copies(
                         "payload_bits": PAYLOAD_BITS,
                         "version": WM_VERSION,
                     },
+                    "embedding_visuals": embedding_visuals,
                 }
 
                 signed_record = crypto.sign_record(record, private_key)

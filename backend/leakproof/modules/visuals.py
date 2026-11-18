@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from leakproof.modules.image_matching import load_bgr
 from leakproof.modules.metrics import ssim_map
+from leakproof.modules.watermark import embedding_change_visuals
 
 CROPPED_TINT = (255, 140, 40)    # BGR light blue: area filled from the original
 EDIT_COLOR = (0, 0, 255)         # red boxes: suspected local alteration
@@ -88,6 +89,8 @@ def build_visuals(analysis: dict, original, suspicious, issued=None, out_dir=Non
         if iss.shape == orig.shape:      # the invisible watermark itself, amplified so it can be seen
             res = np.clip(np.abs(iss.astype(np.int16) - orig.astype(np.int16)) * 25, 0, 255).astype(np.uint8)
             save("watermark_residual", res)
+            for name, image in embedding_change_visuals(orig, iss).items():
+                save(name, image)
 
     ok = analysis["alignment"]["ok"] and "warped" in arr
     paths["reconstruction_ok"] = bool(ok)

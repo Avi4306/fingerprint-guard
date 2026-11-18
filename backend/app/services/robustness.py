@@ -2,11 +2,8 @@
 Robustness testing.
 
 Each attack runs on a stored copy whose payload is known. Codec attacks (JPEG, WebP)
-use Pillow's real encoders. The attacked image is decoded with the LeakProof DCT-QIM
-engine and compared with the ground-truth payload.
-
-Attacks that change geometry (resize-only, crop) are decoded at their resulting
-dimensions. These attacks may disrupt the watermark's block layout and reduce recovery.
+use Pillow's real encoders. Geometric attacks are scored both directly and after
+alignment to the unwatermarked source image.
 """
 
 from __future__ import annotations
@@ -191,11 +188,17 @@ _ATTACK_INDEX = {name: i for i, name in enumerate(ATTACKS)}
 
 @dataclass(frozen=True)
 class Score:
-    ber: float
+    ber: float | None
     confidence: float
     detected: bool
     exact: bool
-    failed: bool
+    failure_stage: str | None = None
+    failure_reason: str | None = None
+    alignment_inliers: int | None = None
+
+    @property
+    def failed(self) -> bool:
+        return self.failure_stage is not None
 
 
 @dataclass(frozen=True)
@@ -204,6 +207,12 @@ class Trial:
     psnr_db: float | None
     runtime_ms: float
     direct_score: Score | None = None
+
+
+class _ExtractionFailure(Exception):
+    def __init__(self, message: str, alignment: dict[str, Any] | None):
+        super().__init__(message)
+        self.alignment = alignment
 
 
 
@@ -216,8 +225,9 @@ def _extract_bits(
     rgb: np.ndarray,
     delta: float,
     reference: np.ndarray | None = None,
-) -> tuple[list[int], float]:
+) -> tuple[list[int], float, dict[str, Any] | None]:
     bgr = cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2BGR)
+    alignment_info = None
 
     if reference is not None:
         from leakproof.modules.alignment import align
@@ -227,28 +237,32 @@ def _extract_bits(
             cv2.COLOR_RGB2BGR,
         )
 
-        alignment = align(bgr, reference_bgr)
-        print(
-    "[ALIGN DEBUG]",
-    "ok:", alignment["ok"],
-    "inliers:", alignment["inliers"],
-    "inlier_ratio:", alignment["inlier_ratio"],
-    "reproj_rmse:", alignment["reproj_rmse"],
-    "reason:", alignment["reason"],
-    "geometry:", alignment["geometry"],
-)
+        try:
+            alignment = align(bgr, reference_bgr)
+        except (ValueError, cv2.error) as exc:
+            return [], 0.0, {
+                "ok": False,
+                "inliers": 0,
+                "reason": f"Alignment failed: {exc}",
+            }
+        alignment_info = {
+            "ok": alignment["ok"],
+            "inliers": alignment["inliers"],
+            "reason": alignment["reason"],
+        }
 
         if not alignment["ok"]:
-            raise ValueError(
-                f"Geometric alignment failed: {alignment['reason']}"
-            )
+            return [], 0.0, alignment_info
 
-        extracted = extract_watermark(
-            alignment["warped"],
-            delta=delta,
-            nbits=64,
-            mask=alignment["mask"],
-        )
+        try:
+            extracted = extract_watermark(
+                alignment["warped"],
+                delta=delta,
+                nbits=64,
+                mask=alignment["mask"],
+            )
+        except (ValueError, cv2.error) as exc:
+            raise _ExtractionFailure(str(exc), alignment_info) from exc
     else:
         extracted = extract_watermark(
             bgr,
@@ -259,7 +273,7 @@ def _extract_bits(
     bits = np.asarray(extracted["bits"], dtype=np.uint8).reshape(-1).tolist()
     confidence = float(extracted.get("coherence", 0.0))
 
-    return bits, confidence
+    return bits, confidence, alignment_info
 
 
 
@@ -271,12 +285,24 @@ def score_payload(
     reference: np.ndarray | None = None,
 ) -> Score:
     """Extract the DCT-QIM payload and compare it with the known fingerprint."""
+    alignment = None
     try:
-        decoded_bits, confidence = _extract_bits(
+        decoded_bits, confidence, alignment = _extract_bits(
             rgb,
             delta,
             reference=reference,
         )
+
+        if alignment is not None and not alignment["ok"]:
+            return Score(
+                ber=None,
+                confidence=0.0,
+                detected=False,
+                exact=False,
+                failure_stage="alignment",
+                failure_reason=alignment["reason"],
+                alignment_inliers=alignment["inliers"],
+            )
 
         if len(decoded_bits) != len(target_bits):
             raise ValueError("Extracted payload has an unexpected length")
@@ -292,16 +318,29 @@ def score_payload(
             confidence=confidence,
             detected=ber <= threshold,
             exact=errors == 0,
-            failed=False,
+            alignment_inliers=alignment["inliers"] if alignment else None,
         )
 
-    except (ValueError, cv2.error):
+    except _ExtractionFailure as exc:
+        alignment = exc.alignment
         return Score(
-            ber=0.5,
+            ber=None,
             confidence=0.0,
             detected=False,
             exact=False,
-            failed=True,
+            failure_stage="extraction",
+            failure_reason=str(exc),
+            alignment_inliers=alignment["inliers"] if alignment else None,
+        )
+    except (ValueError, cv2.error) as exc:
+        return Score(
+            ber=None,
+            confidence=0.0,
+            detected=False,
+            exact=False,
+            failure_stage="extraction",
+            failure_reason=str(exc),
+            alignment_inliers=alignment["inliers"] if alignment else None,
         )
 
 
@@ -358,22 +397,34 @@ def _aggregate(spec: AttackSpec, level: float, runs: list[Trial]) -> dict[str, A
     n = len(runs)
     qualities = [r.psnr_db for r in runs if r.psnr_db is not None]
     direct = [r.direct_score for r in runs if r.direct_score is not None]
+    recovered = [r.score for r in runs if r.score.ber is not None]
+    direct_recovered = [s for s in direct if s.ber is not None]
 
     return {
         "level": float(level),
         "label": f"{level:g} {spec.level_unit}",
         "trials": n,
-        "mean_ber": float(np.mean([r.score.ber for r in runs])),
+        "valid_trials": len(recovered),
+        "mean_ber": float(np.mean([s.ber for s in recovered])) if recovered else None,
         "recovery_rate": sum(r.score.exact for r in runs) / n,
         "detection_rate": sum(r.score.detected for r in runs) / n,
-        "mean_confidence": float(np.mean([r.score.confidence for r in runs])),
-        "direct_mean_ber": float(np.mean([s.ber for s in direct])) if direct else None,
+        "mean_confidence": float(np.mean([s.confidence for s in recovered])) if recovered else None,
+        "direct_valid_trials": len(direct_recovered),
+        "direct_mean_ber": float(np.mean([s.ber for s in direct_recovered])) if direct_recovered else None,
         "direct_recovery_rate": sum(s.exact for s in direct) / len(direct) if direct else None,
         "direct_detection_rate": sum(s.detected for s in direct) / len(direct) if direct else None,
+        "direct_mean_confidence": (
+            float(np.mean([s.confidence for s in direct_recovered])) if direct_recovered else None
+        ),
         "mean_psnr_db": float(np.mean(qualities)) if qualities else None,
         "mean_runtime_ms": float(np.mean([r.runtime_ms for r in runs])),
         "errors": sum(r.score.failed for r in runs),
         "direct_errors": sum(s.failed for s in direct),
+        "alignment_failures": sum(r.score.failure_stage == "alignment" for r in runs),
+        "extraction_failures": sum(r.score.failure_stage == "extraction" for r in runs),
+        "payload_mismatches": sum(
+            r.score.ber is not None and not r.score.exact for r in runs
+        ),
     }
 
 
@@ -392,6 +443,7 @@ def run_suite(
 
     target = bits_of(payload)
 
+    started = perf_counter()
     baseline = score_payload(marked, target, threshold, delta)
     unmarked = score_payload(original, target, threshold, delta)
 
@@ -439,16 +491,31 @@ def run_suite(
 
     n = len(all_trials)
     attributed = [s.detected for s in other_scores]
+    valid_scores = [t.score for t in all_trials if t.score.ber is not None]
 
     return {
+        "runtime_ms": (perf_counter() - started) * 1000.0,
         "baseline_ber": baseline.ber,
-        "baseline_detected": baseline.detected,
+        "baseline_detected": baseline.detected if not baseline.failed else None,
+        "baseline_failure_stage": baseline.failure_stage,
         "unmarked_original_ber": unmarked.ber,
-        "false_positive": unmarked.detected,
+        "unmarked_failure_stage": unmarked.failure_stage,
+        "false_positive": unmarked.detected if not unmarked.failed else None,
         "false_attribution_rate": (
-            sum(attributed) / len(attributed) if attributed else None
+            sum(attributed) / sum(not s.failed for s in other_scores)
+            if any(not s.failed for s in other_scores) else None
         ),
         "other_copies_tested": len(other_scores),
+        "other_copy_extraction_failures": sum(s.failed for s in other_scores),
+        "valid_attack_trials": len(valid_scores),
+        "alignment_failures": sum(t.score.failure_stage == "alignment" for t in all_trials),
+        "alignment_successes": sum(
+            t.score.alignment_inliers is not None for t in all_trials
+        ),
+        "extraction_failures": sum(t.score.failure_stage == "extraction" for t in all_trials),
+        "payload_mismatches": sum(
+            t.score.ber is not None and not t.score.exact for t in all_trials
+        ),
         "overall_recovery_rate": (
             sum(t.score.exact for t in all_trials) / n if n else 0.0
         ),
@@ -456,7 +523,7 @@ def run_suite(
             sum(t.score.detected for t in all_trials) / n if n else 0.0
         ),
         "mean_ber": (
-            float(np.mean([t.score.ber for t in all_trials])) if n else 0.0
+            float(np.mean([s.ber for s in valid_scores])) if valid_scores else None
         ),
         "attacks": attack_results,
     }
@@ -492,7 +559,7 @@ def score_colluders(
     delta: float,
 ) -> list[dict[str, Any]]:
 
-    decoded_bits, confidence = _extract_bits(combined, delta)
+    decoded_bits, confidence, _alignment = _extract_bits(combined, delta)
 
     results = []
 

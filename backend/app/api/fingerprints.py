@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+import cv2
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -19,12 +20,22 @@ from app.services.fingerprint_service import WatermarkError, embed_copies, extra
 from app.services.storage import StorageBackend, get_storage
 
 from app.utils.validation import ImageValidationError, inspect_image
+from app.utils.imaging import decode_raster
+from leakproof.modules.watermark import embedding_change_visuals
 
 router = APIRouter(
     prefix="/fingerprints",
     tags=["fingerprints"],
     dependencies=[Depends(require_role(INVESTIGATOR))],
 )
+
+EMBEDDING_VISUAL_NAMES = {
+    "original",
+    "watermarked",
+    "pixel_change_mask",
+    "pixel_difference_intensity",
+    "pixel_difference_amplified",
+}
 
 
 @router.post("/embed", response_model=EmbedResponse, status_code=201)
@@ -112,6 +123,79 @@ def download_copy(
         headers={
             "Cache-Control": "private, no-store",
             "Content-Disposition": f'attachment; filename="fingerprint-{copy.id}.png"',
+        },
+    )
+
+
+@router.get("/{copy_id}/visuals/{visual_name}")
+def get_copy_visual(
+    copy_id: str,
+    visual_name: str,
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+):
+    if visual_name not in EMBEDDING_VISUAL_NAMES:
+        raise HTTPException(status_code=404, detail="Embedding visualization not found")
+
+    copy = db.get(FingerprintCopy, copy_id)
+    if copy is None or copy.storage_key is None:
+        raise HTTPException(status_code=404, detail="Fingerprint copy not found")
+
+    source = db.get(SourceImage, copy.source_id)
+    if source is None or source.storage_key is None:
+        raise HTTPException(status_code=404, detail="Source image not found")
+
+    manifest = (
+        copy.issuance_record.get("embedding_visuals", {})
+        if isinstance(copy.issuance_record, dict)
+        else {}
+    )
+    images = manifest.get("images", {}) if isinstance(manifest, dict) else {}
+    storage_key = images.get(visual_name)
+
+    if visual_name == "original":
+        storage_key = source.storage_key
+    elif visual_name == "watermarked":
+        storage_key = copy.storage_key
+    elif not storage_key:
+        storage_key = (
+            f"embedding-visuals/{copy.id}/on-demand/{visual_name}.png"
+        )
+        try:
+            data = storage.get(storage_key)
+        except FileNotFoundError:
+            original_rgb = decode_raster(storage.get(source.storage_key)).rgb
+            marked_rgb = decode_raster(storage.get(copy.storage_key)).rgb
+            original_bgr = cv2.cvtColor(original_rgb, cv2.COLOR_RGB2BGR)
+            marked_bgr = cv2.cvtColor(marked_rgb, cv2.COLOR_RGB2BGR)
+            maps = embedding_change_visuals(original_bgr, marked_bgr)
+            encoded = {}
+            for name, image in maps.items():
+                ok, buffer = cv2.imencode(".png", image)
+                if not ok:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Could not encode embedding visualization: {name}",
+                    )
+                encoded[name] = buffer.tobytes()
+            for name, blob in encoded.items():
+                storage.put(
+                    f"embedding-visuals/{copy.id}/on-demand/{name}.png",
+                    blob,
+                )
+            data = encoded[visual_name]
+    else:
+        data = storage.get(storage_key)
+
+    if visual_name in {"original", "watermarked"}:
+        data = storage.get(storage_key)
+
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 

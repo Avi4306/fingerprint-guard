@@ -54,6 +54,7 @@ class SourceEvidence:
     ranked: list[dict]
     notes: list[str] = field(default_factory=list)
     correlation: dict | None = None
+    watermark: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,22 @@ def _not_evaluable(source, note):
         ranked=[],
         notes=[note],
     )
+
+
+def _selected_visual_source_ids(visual_retrieval):
+    methods = visual_retrieval.get("methods") or {}
+    if methods:
+        return {
+            match["source_id"]
+            for matches in methods.values()
+            for match in matches
+            if match.get("selected")
+        }
+    return {
+        match["source_id"]
+        for match in visual_retrieval.get("matches", [])
+        if match.get("selected")
+    }
 
 
 def _valid_issuance(copy, source):
@@ -247,6 +264,18 @@ def _evaluate_source(source, copies, image_bgr, storage):
         valid, message = _valid_issuance(copy, source)
 
         if valid:
+            try:
+                copy_data = storage.get(copy.storage_key)
+            except FileNotFoundError:
+                valid = False
+                message = "Issued copy is missing from storage."
+            else:
+                actual_hash = hashlib.sha256(copy_data).hexdigest()
+                if actual_hash != copy.issuance_record["copy_hash"]:
+                    valid = False
+                    message = "Stored issued-copy hash does not match the signed issuance record."
+
+        if valid:
             verified.append(copy)
         else:
             rejected.append({
@@ -283,7 +312,17 @@ def _evaluate_source(source, copies, image_bgr, storage):
         for copy in verified
     }
 
-    original_data = storage.get(source.storage_key)
+    try:
+        original_data = storage.get(source.storage_key)
+    except FileNotFoundError:
+        return _not_evaluable(source, "Registered source image is missing from storage.")
+
+    if hashlib.sha256(original_data).hexdigest() != source.sha256:
+        return _not_evaluable(
+            source,
+            "Stored registered-source hash does not match its database record.",
+        )
+
     original_raster = decode_raster(original_data)
     original_bgr = cv2.cvtColor(
         original_raster.rgb,
@@ -303,13 +342,29 @@ def _evaluate_source(source, copies, image_bgr, storage):
             "method": "direct",
             "extracted": direct,
             "geometry": None,
+            "alignment": None,
         })
     except (ValueError, cv2.error) as exc:
         direct_error = str(exc)
     else:
         direct_error = None
 
-    alignment_result = align(image_bgr, original_bgr)
+    try:
+        alignment_result = align(image_bgr, original_bgr)
+    except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
+        alignment_result = {
+            "ok": False,
+            "reason": f"Alignment failed: {exc}",
+            "inliers": 0,
+            "inlier_ratio": 0.0,
+            "reproj_rmse": None,
+            "geometry": None,
+        }
+    correlation_result = None
+    correlation_decision = None
+    correlation_error = None
+    alignment_extraction_error = None
+    evaluated = []
 
     if alignment_result["ok"]:
         try:
@@ -323,8 +378,15 @@ def _evaluate_source(source, copies, image_bgr, storage):
                 "method": "aligned",
                 "extracted": aligned,
                 "geometry": alignment_result["geometry"],
+                "alignment": {
+                    "inliers": alignment_result["inliers"],
+                    "inlier_ratio": alignment_result["inlier_ratio"],
+                    "reproj_rmse": alignment_result["reproj_rmse"],
+                    "geometry": alignment_result["geometry"],
+                },
             })
         except (ValueError, cv2.error) as exc:
+            alignment_extraction_error = str(exc)
             alignment_result["reason"] = (
                 f"Aligned extraction failed: {exc}"
             )
@@ -335,10 +397,6 @@ def _evaluate_source(source, copies, image_bgr, storage):
                 alignment_result.get("reason", "Alignment failed."),
             ]
             return _not_evaluable(source, " ".join(notes))
-
-        correlation_result = None
-        correlation_decision = None
-        correlation_error = None
 
         if alignment_result["ok"]:
             issued_images = {}
@@ -368,8 +426,6 @@ def _evaluate_source(source, copies, image_bgr, storage):
                     correlation_decision = decide_corr(correlation_result)
                 except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
                     correlation_error = f"Correlation failed: {exc}"
-
-        evaluated = []
 
     for attempt in attempts:
         ranked = rank_candidates(
@@ -434,6 +490,9 @@ def _evaluate_source(source, copies, image_bgr, storage):
     if direct_error:
         notes.append(f"Direct extraction: {direct_error}")
 
+    if alignment_extraction_error:
+        notes.append(f"Aligned extraction: {alignment_extraction_error}")
+
     if not alignment_result["ok"]:
         notes.append(
             f"Alignment unavailable: {alignment_result['reason']}"
@@ -481,6 +540,17 @@ def _evaluate_source(source, copies, image_bgr, storage):
         ranked=ranked_output,
         notes=notes,
         correlation=correlation_output,
+        watermark={
+            "extraction_method": attempt["method"],
+            "alignment": attempt["alignment"],
+            "images_tried": len(candidates),
+            "strength": float(attempt["extracted"].get("strength", 0.0)),
+            "coherence": float(attempt["extracted"].get("coherence", 0.0)),
+            "usable_block_fraction": float(
+                attempt["extracted"].get("usable_block_fraction", 0.0)
+            ),
+            "verdict": decision,
+        },
     )
 
     evidence.notes.append(
@@ -693,12 +763,20 @@ def run_investigation(
         )
 
     visual_candidates = []
+    source_storage_errors = {}
     if within_limit:
         for source, _copies in sources:
             try:
-                visual_candidates.append((source, storage.get(source.storage_key)))
+                source_data = storage.get(source.storage_key)
             except FileNotFoundError:
+                source_storage_errors[source.id] = "Registered source image is missing from storage."
                 continue
+            if hashlib.sha256(source_data).hexdigest() != source.sha256:
+                source_storage_errors[source.id] = (
+                    "Stored registered-source hash does not match its database record."
+                )
+                continue
+            visual_candidates.append((source, source_data))
     visual_retrieval = (
         rank_visual_sources(raster.rgb, visual_candidates)
         if within_limit
@@ -710,11 +788,7 @@ def run_investigation(
         }
     )
 
-    selected_source_ids = {
-        match["source_id"]
-        for match in visual_retrieval.get("matches", [])
-        if match.get("selected")
-    }
+    selected_source_ids = _selected_visual_source_ids(visual_retrieval)
 
     evidences = []
     for source, copies in sources:
@@ -730,6 +804,8 @@ def run_investigation(
             evidences.append(
                 _evaluate_source(source, copies, image_bgr, storage)
             )
+        elif source.id in source_storage_errors:
+            evidences.append(_not_evaluable(source, source_storage_errors[source.id]))
         else:
             reason = visual_retrieval.get("reason")
             if not reason:
@@ -745,16 +821,37 @@ def run_investigation(
     ):
         if not within_limit:
             reasons = ["Image exceeded the pixel limit; source matching and watermark attribution were not run."]
-        elif visual_retrieval.get("status") != "completed":
+        elif visual_retrieval.get("status") == "unavailable":
             reasons = [
-                "AI visual source matching was unavailable, so recipient-copy attribution was not run.",
-                str(visual_retrieval.get("reason", "Check the local ResNet model configuration.")),
+                "Visual source matching was unavailable, so recipient-copy attribution was not run.",
+                *[
+                    str(message)
+                    for message in visual_retrieval.get("errors", {}).values()
+                ],
+                str(
+                    visual_retrieval.get(
+                        "reason",
+                        "Check the local pixel, SIFT, and ResNet matching configuration.",
+                    )
+                ),
             ]
+        elif visual_retrieval.get("reason") and not visual_retrieval.get("methods"):
+            reasons = [str(visual_retrieval["reason"])]
         elif not selected_source_ids:
-            reasons = [
-                "AI visual matching did not find a source above the configured threshold. No recipient copies were checked.",
-                "Use a less-cropped or higher-quality image, or calibrate the source similarity threshold for this image set.",
-            ]
+            if source_storage_errors:
+                reasons = [
+                    "One or more registered source files failed integrity checks; recipient-copy attribution was not run.",
+                    *sorted(set(source_storage_errors.values())),
+                ]
+            else:
+                reasons = [
+                    "Pixel, SIFT/RANSAC, and ResNet matching did not select a source above their configured thresholds. No recipient copies were checked.",
+                    "These source-retrieval thresholds are placeholders unless explicitly calibrated for this image set.",
+                    *[
+                        str(message)
+                        for message in visual_retrieval.get("errors", {}).values()
+                    ],
+                ]
         elif any(
             copy.scheme != WM_VERSION or not isinstance(copy.issuance_record, dict)
             for _source, copies in sources

@@ -25,6 +25,7 @@ from app.utils.imaging import decode_raster
 router = APIRouter(prefix="/robustness", tags=["robustness"])
 
 OTHER_COPIES_SAMPLE = 20
+MAX_ROBUSTNESS_PIXEL_WORK = 4_320_000_000
 
 
 def _copy_delta(copy: FingerprintCopy) -> float:
@@ -117,9 +118,25 @@ def run_robustness_test(
         )
         .limit(OTHER_COPIES_SAMPLE)
     ).all()
-    other_rgbs = [decode_raster(storage.get(o.storage_key)).rgb for o in others]
 
     delta = _copy_delta(copy)
+    scoring_calls = 2 + len(others)
+    for name in attack_names:
+        spec = ATTACKS[name]
+        scoring_calls += len(spec.levels) * payload.trials * (
+            2 if name in {"crop", "resize", "rotate", "perspective"} else 1
+        )
+    pixel_work = scoring_calls * marked.shape[0] * marked.shape[1]
+    if pixel_work > MAX_ROBUSTNESS_PIXEL_WORK:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This test is estimated at {pixel_work:,} pixel-extractions, above the "
+                f"supported limit of {MAX_ROBUSTNESS_PIXEL_WORK:,}. Select fewer attacks "
+                "or reduce trials."
+            ),
+        )
+    other_rgbs = [decode_raster(storage.get(o.storage_key)).rgb for o in others]
 
     try:
         result = run_suite(
@@ -135,12 +152,16 @@ def run_robustness_test(
         )
     except (WatermarkError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    result["estimated_pixel_work"] = pixel_work
     db.add(
         AuditLog(
             action="robustness.test",
             entity_type="fingerprint_copy",
             entity_id=copy.id,
-            summary=f"Robustness test: {len(attack_names)} attacks x {payload.trials} trials",
+            summary=(
+                f"Robustness test: {len(attack_names)} attacks x {payload.trials} trials "
+                f"in {result['runtime_ms'] / 1000:.1f}s"
+            ),
             actor=user.username,
         )
     )

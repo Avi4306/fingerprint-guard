@@ -71,6 +71,13 @@ class EmbedRequest(BaseModel):
     recipient_ids: list[str] = Field(min_length=1, max_length=200)
 
 
+class EmbeddingVisualsOut(BaseModel):
+    threshold: int
+    amplification: int
+    note: str
+    images: dict[str, str]
+
+
 class FingerprintCopyOut(BaseModel):
     id: str
     source_id: str
@@ -83,6 +90,7 @@ class FingerprintCopyOut(BaseModel):
     # Only the length is exposed. The payload itself is reserved for investigations.
     payload_length: int
     psnr_db: float | None
+    embedding_visuals: EmbeddingVisualsOut
     created_at: datetime
 
 
@@ -110,6 +118,15 @@ class ExtractResponse(BaseModel):
 
 
 def to_copy_out(copy: FingerprintCopy) -> FingerprintCopyOut:
+    visualization = (
+        copy.issuance_record.get("embedding_visuals")
+        if isinstance(copy.issuance_record, dict)
+        else None
+    ) or {}
+    note = visualization.get("note") or (
+        "Spatial pixel differences from DCT-QIM embedding; this does not expose "
+        "DCT coefficients or imply that each changed pixel independently carries a bit."
+    )
     return FingerprintCopyOut(
         id=copy.id,
         source_id=copy.source_id,
@@ -121,6 +138,21 @@ def to_copy_out(copy: FingerprintCopy) -> FingerprintCopyOut:
         scheme=copy.scheme,
         payload_length=len(copy.payload_bits or ""),
         psnr_db=copy.psnr_db,
+        embedding_visuals=EmbeddingVisualsOut(
+            threshold=int(visualization.get("threshold", 1)),
+            amplification=int(visualization.get("amplification", 8)),
+            note=note,
+            images={
+                name: f"/fingerprints/{copy.id}/visuals/{name}"
+                for name in (
+                    "original",
+                    "watermarked",
+                    "pixel_change_mask",
+                    "pixel_difference_intensity",
+                    "pixel_difference_amplified",
+                )
+            },
+        ),
         created_at=copy.created_at,
     )
 
@@ -166,13 +198,23 @@ class LevelResult(BaseModel):
     level: float
     label: str
     trials: int
-    mean_ber: float
+    valid_trials: int
+    mean_ber: float | None
     recovery_rate: float
     detection_rate: float
-    mean_confidence: float
+    mean_confidence: float | None
+    direct_valid_trials: int
+    direct_mean_ber: float | None
+    direct_recovery_rate: float | None
+    direct_detection_rate: float | None
+    direct_mean_confidence: float | None
     mean_psnr_db: float | None
     mean_runtime_ms: float
     errors: int
+    direct_errors: int
+    alignment_failures: int
+    extraction_failures: int
+    payload_mismatches: int
 
 
 class AttackResult(BaseModel):
@@ -189,15 +231,25 @@ class RobustnessReport(BaseModel):
     payload_bits: int
     trials: int
     detection_threshold: float
-    baseline_ber: float
-    baseline_detected: bool
-    unmarked_original_ber: float
-    false_positive: bool
+    runtime_ms: float
+    estimated_pixel_work: int
+    baseline_ber: float | None
+    baseline_detected: bool | None
+    baseline_failure_stage: str | None
+    unmarked_original_ber: float | None
+    unmarked_failure_stage: str | None
+    false_positive: bool | None
     false_attribution_rate: float | None
     other_copies_tested: int
+    other_copy_extraction_failures: int
+    valid_attack_trials: int
+    alignment_successes: int
+    alignment_failures: int
+    extraction_failures: int
+    payload_mismatches: int
     overall_recovery_rate: float
     overall_detection_rate: float
-    mean_ber: float
+    mean_ber: float | None
     attacks: list[AttackResult]
 
 

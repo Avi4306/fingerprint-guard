@@ -20,7 +20,7 @@ export function RobustnessPage() {
         <h1 className="text-2xl font-semibold">Robustness testing</h1>
         <p className="text-sm text-slate-500">
           Apply common edits to a copy and measure whether its fingerprint still survives. Results are summary
-          statistics only: the payload is never displayed.
+          statistics only: the payload is never displayed. Geometric attacks show direct and alignment-aware scores.
         </p>
       </div>
       <SingleCopyTest copies={copies.data ?? []} attacks={attacks.data ?? []} />
@@ -124,18 +124,34 @@ function SingleCopyTest({ copies, attacks }: { copies: FingerprintCopy[]; attack
       {report && (
         <div className="space-y-4">
           <div className="flex flex-wrap gap-2">
-            <StatusBadge ok={report.baseline_detected} okText="Clean copy detected" badText="Clean copy not detected" />
-            <StatusBadge ok={!report.false_positive} okText="No false positive on original" badText="False positive on original" />
+            {report.baseline_detected === null ? (
+              <span className="self-center text-sm text-amber-700">
+                Clean-copy extraction unavailable ({report.baseline_failure_stage ?? "unknown"})
+              </span>
+            ) : (
+              <StatusBadge ok={report.baseline_detected} okText="Clean copy detected" badText="Clean copy not detected" />
+            )}
+            {report.false_positive === null ? (
+              <span className="self-center text-sm text-amber-700">
+                Original false-positive check unavailable ({report.unmarked_failure_stage ?? "unknown"})
+              </span>
+            ) : (
+              <StatusBadge ok={!report.false_positive} okText="No false positive on original" badText="False positive on original" />
+            )}
             <span className="text-xs text-slate-500 self-center">
-              Overall recovery {percent(report.overall_recovery_rate)} · mean BER {fixed(report.mean_ber, 3)} · engine {report.engine}
+              {report.valid_attack_trials}/{report.attacks.reduce((sum, attack) =>
+                sum + attack.levels.reduce((levelSum, level) => levelSum + level.trials, 0), 0)} valid scored trials
+              · recovery {percent(report.overall_recovery_rate)} · mean BER {fixed(report.mean_ber, 3)}
+              · alignment failures {report.alignment_failures} · extraction failures {report.extraction_failures}
+              · payload mismatches {report.payload_mismatches} · {(report.runtime_ms / 1000).toFixed(1)}s · {report.engine}
             </span>
           </div>
           {report.attacks.map((attack) => (
             <div key={attack.name} className="overflow-x-auto rounded-lg border border-slate-200">
               <div className="flex items-center justify-between bg-slate-50 px-3 py-2">
                 <h3 className="text-sm font-semibold">{attack.label}</h3>
-                {!attack.geometry_preserved && (
-                  <span className="text-xs text-amber-700">Changes dimensions: spread engine may not recover</span>
+                {["crop", "resize", "rotate", "perspective"].includes(attack.name) && (
+                  <span className="text-xs text-amber-700">Final score uses SIFT alignment; direct score is shown separately</span>
                 )}
               </div>
               <table className="min-w-full divide-y divide-slate-100">
@@ -144,9 +160,12 @@ function SingleCopyTest({ copies, attacks }: { copies: FingerprintCopy[]; attack
                     <th className="th">Level</th>
                     <th className="th">Recovery</th>
                     <th className="th">Detection</th>
-                    <th className="th">Mean BER</th>
+                    <th className="th">Direct BER</th>
+                    <th className="th">Final BER</th>
                     <th className="th">PSNR (dB)</th>
-                    <th className="th">Errors</th>
+                    <th className="th">Align fail</th>
+                    <th className="th">Extract fail</th>
+                    <th className="th">Payload mismatch</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -155,9 +174,12 @@ function SingleCopyTest({ copies, attacks }: { copies: FingerprintCopy[]; attack
                       <td className="td">{lv.label}</td>
                       <td className="td tabular-nums">{percent(lv.recovery_rate)}</td>
                       <td className="td tabular-nums">{percent(lv.detection_rate)}</td>
+                      <td className="td tabular-nums">{fixed(lv.direct_mean_ber, 3)}</td>
                       <td className="td tabular-nums">{fixed(lv.mean_ber, 3)}</td>
                       <td className="td tabular-nums">{fixed(lv.mean_psnr_db, 1)}</td>
-                      <td className="td tabular-nums">{lv.errors}</td>
+                      <td className="td tabular-nums">{lv.alignment_failures}</td>
+                      <td className="td tabular-nums">{lv.extraction_failures}</td>
+                      <td className="td tabular-nums">{lv.payload_mismatches}</td>
                     </tr>
                   ))}
                 </tbody>

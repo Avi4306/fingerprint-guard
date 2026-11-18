@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { AuthedImage, DropZone, Notice, StatusBadge } from "../components/ui";
 import { useAsync } from "../hooks/useAsync";
-import { apiGet, apiPost, apiUpload, downloadBlob, ApiError } from "../services/api";
+import { apiGet, apiPost, apiUpload, downloadBlob, fetchBlobUrl, ApiError } from "../services/api";
 import type { EmbedResponse, FingerprintCopy, ImageRecord, Recipient } from "../types";
 import { formatBytes, formatDate, fixed } from "../utils/format";
 
@@ -118,6 +118,7 @@ function UploadForm({ onUploaded }: { onUploaded: (img: ImageRecord) => void }) 
 function SourceDetail({ image }: { image: ImageRecord }) {
   const recipients = useAsync(() => apiGet<Recipient[]>("/recipients"), []);
   const copies = useAsync(() => apiGet<FingerprintCopy[]>(`/fingerprints?source_id=${image.id}`), [image.id]);
+  const [visualCopyId, setVisualCopyId] = useState<string | null>(null);
 
   return (
     <>
@@ -181,7 +182,16 @@ function SourceDetail({ image }: { image: ImageRecord }) {
                     <td className="td tabular-nums">{fixed(copy.psnr_db, 1)}</td>
                     <td className="td text-xs">{formatDate(copy.created_at)}</td>
                     <td className="td text-right">
-                      <DownloadCopy copy={copy} />
+                      <div className="flex flex-col items-end gap-2">
+                        <DownloadCopy copy={copy} />
+                        <button
+                          type="button"
+                          className="text-xs text-brand-700 underline"
+                          onClick={() => setVisualCopyId((current) => current === copy.id ? null : copy.id)}
+                        >
+                          {visualCopyId === copy.id ? "Hide pixel changes" : "View pixel changes"}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -189,8 +199,81 @@ function SourceDetail({ image }: { image: ImageRecord }) {
             </table>
           </div>
         )}
+        {visualCopyId && copies.data && (
+          <EmbeddingVisualization
+            copy={copies.data.find((copy) => copy.id === visualCopyId) ?? null}
+          />
+        )}
       </section>
     </>
+  );
+}
+
+function EmbeddingVisualization({ copy }: { copy: FingerprintCopy | null }) {
+  const [images, setImages] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const urls: string[] = [];
+    setImages({});
+    setError(null);
+    if (!copy) return () => {};
+
+    const load = async () => {
+      const loaded: Record<string, string> = {};
+      for (const [name, path] of Object.entries(copy.embedding_visuals.images)) {
+        try {
+          const url = await fetchBlobUrl(path);
+          urls.push(url);
+          loaded[name] = url;
+        } catch {
+          if (!cancelled) setError("Some embedding visualization images could not be loaded.");
+        }
+      }
+      if (!cancelled) setImages(loaded);
+    };
+    void load();
+    return () => {
+      cancelled = true;
+      urls.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, [copy]);
+
+  if (!copy) return null;
+
+  const labels: Record<string, string> = {
+    original: "Original image",
+    watermarked: "Watermarked copy",
+    pixel_change_mask: "Pixel-change mask (white = change > 1 level)",
+    pixel_difference_intensity: "Grayscale difference intensity",
+    pixel_difference_amplified: `Amplified difference (×${copy.embedding_visuals.amplification})`,
+  };
+
+  return (
+    <div className="mt-4 space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+      <div>
+        <h3 className="font-semibold">Watermark embedding visualization</h3>
+        <p className="text-xs text-slate-600">
+          The binary mask uses a per-pixel maximum-channel threshold greater than {copy.embedding_visuals.threshold}
+          {" "}intensity level. The grayscale maps show the actual spatial pixel differences; they do not expose DCT
+          coefficients or mean each changed pixel independently carries a watermark bit.
+        </p>
+        <p className="mt-1 text-xs text-slate-500">{copy.embedding_visuals.note}</p>
+      </div>
+      {error && <Notice tone="error">{error}</Notice>}
+      <div className="grid gap-4 sm:grid-cols-2">
+        {Object.entries(images).map(([name, url]) => (
+          <div key={name} className="space-y-1">
+            <h4 className="text-sm font-medium">{labels[name] ?? name}</h4>
+            <img src={url} alt={labels[name] ?? name} className="w-full rounded border border-slate-200" loading="lazy" />
+          </div>
+        ))}
+      </div>
+      {Object.keys(images).length === 0 && !error && (
+        <p className="text-sm text-slate-500">Loading pixel-change visualizations…</p>
+      )}
+    </div>
   );
 }
 

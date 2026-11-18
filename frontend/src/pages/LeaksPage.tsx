@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { DropZone, Notice, VerdictBadge } from "../components/ui";
 import { useAsync } from "../hooks/useAsync";
-import { ApiError, apiGet, apiUpload, fetchBlobUrl } from "../services/api";
+import { ApiError, apiGet, apiUpload, downloadBlob, fetchBlobUrl } from "../services/api";
 import type { InvestigationDetail, InvestigationSummary } from "../types";
 import { fixed, formatDate, percent } from "../utils/format";
 
@@ -11,10 +11,31 @@ interface SourceRow {
   confidence?: number;
   margin?: number | null;
   effective_bits?: number;
+  ranked?: {
+    recipient_name?: string;
+    recipient_reference?: string;
+    matched_bits: number;
+    total_bits: number;
+    bra: number;
+    p_value: number;
+  }[];
 }
 
 const FALLBACK_DISCLAIMER =
   "Detection confidence is evidence, not proof of identity or wrongdoing. Confirm independently before taking any action against anyone.";
+
+const REPORT_SECTIONS = [
+  ["overview", "Investigation metadata and verdict"],
+  ["visual_comparison", "Visual comparison and pixel-change maps"],
+  ["supporting_evidence", "Supporting evidence and findings"],
+  ["watermark_statistics", "Watermark statistics and rankings"],
+  ["matching", "Pixel, SIFT and ResNet matching"],
+  ["modifications", "Modifications and visualizations"],
+  ["cryptography", "Cryptographic verification"],
+  ["metadata_forensics", "Metadata, ELA and EXIF"],
+  ["confidence_limitations", "Confidence and limitations"],
+  ["next_steps", "Recommended next steps"],
+] as const;
 
 export function LeaksPage() {
   const list = useAsync(() => apiGet<InvestigationSummary[]>("/investigations"), []);
@@ -67,13 +88,87 @@ export function LeaksPage() {
         <div className="lg:col-span-2">
           {detailError && <Notice tone="error">{detailError}</Notice>}
           {detail ? (
-            <InvestigationReport detail={detail} />
+            <div className="space-y-4">
+              <ReportDownload key={detail.id} investigationId={detail.id} />
+              <InvestigationReport detail={detail} />
+            </div>
           ) : (
             <section className="card text-sm text-slate-500">Run an investigation or pick one from the history.</section>
           )}
         </div>
       </div>
     </div>
+  );
+}
+
+function ReportDownload({ investigationId }: { investigationId: string }) {
+  const [detail, setDetail] = useState<"detailed" | "concise">("detailed");
+  const [selected, setSelected] = useState<Set<string>>(
+    () => new Set(REPORT_SECTIONS.map(([key]) => key)),
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const toggle = (name: string) => {
+    setSelected((previous) => {
+      const next = new Set(previous);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const download = async () => {
+    setBusy(true);
+    setError(null);
+    const query = new URLSearchParams({ detail });
+    selected.forEach((section) => query.append("sections", section));
+    try {
+      await downloadBlob(
+        `/investigations/${encodeURIComponent(investigationId)}/report?${query.toString()}`,
+        `investigation-${investigationId}.pdf`,
+      );
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "The PDF report could not be generated.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="card space-y-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="font-semibold">Investigation PDF report</h2>
+          <p className="text-xs text-slate-500">Unavailable evidence is identified rather than inferred.</p>
+        </div>
+        <div className="flex items-end gap-3">
+          <div>
+            <label className="label" htmlFor="report-detail">Report detail</label>
+            <select id="report-detail" className="input" value={detail} onChange={(event) => setDetail(event.target.value as "detailed" | "concise")}>
+              <option value="detailed">Complete detailed report</option>
+              <option value="concise">Concise report</option>
+            </select>
+          </div>
+          <button type="button" className="btn-primary" disabled={busy || selected.size === 0} onClick={download}>
+            {busy ? "Generating…" : "Download PDF"}
+          </button>
+        </div>
+      </div>
+      <fieldset>
+        <legend className="label">Sections to include</legend>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {REPORT_SECTIONS.map(([key, label]) => (
+            <label key={key} className="flex items-start gap-2 text-sm text-slate-700">
+              <input type="checkbox" className="mt-1 accent-brand-600" checked={selected.has(key)} onChange={() => toggle(key)} />
+              <span>{label}</span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      {selected.size === 0 && <p className="text-xs text-amber-700">Select at least one section.</p>}
+      {error && <Notice tone="error">{error}</Notice>}
+    </section>
   );
 }
 
@@ -169,7 +264,7 @@ function VisualEvidenceGallery({ detail }: { detail: InvestigationDetail }) {
         {Object.entries(images).map(([name, url]) => (
           <div key={name} className="space-y-2">
             <h3 className="text-sm font-medium capitalize">
-              {name.replace("/_/g", " ")}
+              {name.replace(/_/g, " ")}
             </h3>
             <a href={url} target="_blank" rel="noreferrer">
               <img
@@ -198,6 +293,12 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
     : [];
   const matchedCopy = detail.result.matched_copy;
   const visualMatches = detail.result.ai_visual_retrieval;
+  const methodMatches = visualMatches?.methods ?? (
+    visualMatches?.matches && visualMatches.primary_method
+      ? { [visualMatches.primary_method]: visualMatches.matches }
+      : {}
+  );
+  const methodOrder = ["pixel", "sift", "resnet"].filter((method) => method in methodMatches);
 
   return (
     <div className="space-y-4">
@@ -208,7 +309,8 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
             <div className="mt-1"><VerdictBadge verdict={detail.verdict} /></div>
           </div>
           <div className="text-right text-sm">
-            <p>Confidence <span className="font-semibold tabular-nums">{percent(detail.confidence)}</span></p>
+            <p>Evidence score <span className="font-semibold tabular-nums">{percent(detail.confidence)}</span></p>
+            <p className="text-xs text-slate-500">A system evidence score, not a calibrated probability.</p>
             <p className="text-xs text-slate-500">{detail.sources_evaluated} source(s) evaluated · {detail.engine}</p>
           </div>
         </div>
@@ -249,29 +351,62 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
       {visualMatches && (
         <section className="card space-y-3">
           <div>
-            <h2 className="font-semibold">AI visual source candidates</h2>
+            <h2 className="font-semibold">Visual source candidates</h2>
             <p className="text-xs text-slate-500">
-              {visualMatches.model ?? "Visual model"} · scores are similarity, not probabilities. Sources above the threshold are checked for recipient fingerprints.
+              Pixel and SIFT/RANSAC matching run alongside {visualMatches.model ?? "optional ResNet matching"}.
+              Scores are similarity measures, not probabilities; each method uses its own threshold.
             </p>
           </div>
-          {visualMatches.status === "completed" && visualMatches.matches?.length ? (
-            <ol className="divide-y divide-slate-100 rounded-lg border border-slate-200">
-              {visualMatches.matches.map((match, index) => (
-                <li key={match.source_id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
-                  <span><span className="mr-2 text-xs text-slate-400">#{index + 1}</span>{match.source_title}</span>
-                  <span className="flex shrink-0 items-center gap-3 text-xs">
-                    <span className="tabular-nums text-slate-600">{fixed(match.similarity, 3)}</span>
-                    <span className={match.selected ? "text-emerald-700" : "text-slate-400"}>
-                      {match.selected ? "Fingerprint checked" : "Below threshold"}
-                    </span>
-                  </span>
-                </li>
-              ))}
-            </ol>
+          {methodOrder.length ? (
+            <div className="space-y-3">
+              {methodOrder.map((method) => {
+                const matches = methodMatches[method] ?? [];
+                const threshold = visualMatches.thresholds?.[method];
+                const calibrated = visualMatches.threshold_calibrated?.[method] === true;
+                return (
+                  <div key={method} className="rounded-lg border border-slate-200 p-3">
+                    <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                      <h3 className="text-sm font-medium">{method.toUpperCase()}</h3>
+                      <p className="text-xs text-slate-500">
+                        {visualMatches.score_types?.[method] ?? "Similarity score"}
+                        {threshold !== undefined && ` · threshold ${method === "sift" ? `${threshold} inliers` : fixed(threshold, 3)}${calibrated ? "" : " (uncalibrated)"}`}
+                      </p>
+                    </div>
+                    {matches.length ? (
+                      <ol className="divide-y divide-slate-100">
+                        {matches.map((match, index) => (
+                          <li key={match.source_id} className="flex items-center justify-between gap-3 py-2 text-sm">
+                            <span><span className="mr-2 text-xs text-slate-400">#{index + 1}</span>{match.source_title}</span>
+                            <span className="flex shrink-0 items-center gap-3 text-xs">
+                              <span className="tabular-nums text-slate-600">{fixed(match.similarity, 3)}</span>
+                              {method === "sift" && match.inliers !== undefined && (
+                                <span className="text-slate-500">{match.inliers} RANSAC inliers</span>
+                              )}
+                              <span className={match.selected ? "text-emerald-700" : "text-slate-400"}>
+                                {match.selected ? "Fingerprint checked" : "Below threshold"}
+                              </span>
+                            </span>
+                          </li>
+                        ))}
+                      </ol>
+                    ) : (
+                      <p className="text-xs text-slate-500">No candidates were ranked by this method.</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           ) : (
             <p className="text-sm text-slate-500">
               {visualMatches.reason ?? "No visual candidates were available."}
             </p>
+          )}
+          {visualMatches.errors && Object.entries(visualMatches.errors).length > 0 && (
+            <ul className="list-disc space-y-1 pl-5 text-xs text-amber-800">
+              {Object.entries(visualMatches.errors).map(([method, message]) => (
+                <li key={method}>{method}: {message}</li>
+              ))}
+            </ul>
           )}
           {visualMatches.note && <p className="text-xs text-slate-500">{visualMatches.note}</p>}
         </section>
@@ -285,9 +420,9 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
               <tr>
                 <th className="th">Source</th>
                 <th className="th">Outcome</th>
-                <th className="th">Confidence</th>
+                <th className="th">Bit recovery accuracy</th>
                 <th className="th">Margin</th>
-                <th className="th">Bits</th>
+                <th className="th">Recipient fingerprint rankings</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -295,9 +430,24 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
                 <tr key={`${s.source_title ?? "src"}-${i}`}>
                   <td className="td">{s.source_title ?? "—"}</td>
                   <td className="td font-mono text-xs">{s.outcome ?? "—"}</td>
-                  <td className="td tabular-nums">{fixed(s.confidence, 2)}</td>
+                  <td className="td tabular-nums">{s.confidence === undefined ? "—" : percent(s.confidence)}</td>
                   <td className="td tabular-nums">{fixed(s.margin, 2)}</td>
-                  <td className="td tabular-nums">{s.effective_bits ?? "—"}</td>
+                  <td className="td">
+                    {s.ranked?.length ? (
+                      <ol className="space-y-1">
+                        {s.ranked.slice(0, 3).map((rank, rankIndex) => (
+                          <li key={`${rank.recipient_reference ?? rank.recipient_name ?? "recipient"}-${rankIndex}`}>
+                            <span className="font-medium">{rank.recipient_name ?? rank.recipient_reference ?? "Unavailable"}</span>
+                            <span className="ml-2 text-xs text-slate-500">
+                              {rank.matched_bits}/{rank.total_bits} bits · {fixed(rank.bra, 1)}% BRA · p={rank.p_value.toExponential(2)}
+                            </span>
+                          </li>
+                        ))}
+                      </ol>
+                    ) : (
+                      <span className="text-slate-500">No recipient ranking retained</span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

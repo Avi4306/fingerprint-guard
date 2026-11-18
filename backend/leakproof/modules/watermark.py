@@ -85,6 +85,42 @@ def embed_watermark(image, fingerprint: str, delta: float = WM_DELTA,
     return cv2.cvtColor(out, cv2.COLOR_YCrCb2BGR)
 
 
+def embedding_change_visuals(original, watermarked, threshold: int = 1,
+                             amplification: int = 8) -> dict[str, np.ndarray]:
+    """Return spatial pixel-change maps without modifying either input image.
+
+    A pixel is white in the binary mask when any BGR channel changed by more than
+    `threshold` integer intensity levels. The grayscale maps show the maximum
+    per-pixel channel difference, optionally amplified for display. These maps
+    describe spatial output differences; they do not locate DCT coefficients or
+    imply that each changed pixel independently carries a watermark bit.
+    """
+    if threshold < 0:
+        raise ValueError("threshold must be non-negative")
+    if amplification < 1:
+        raise ValueError("amplification must be at least 1")
+
+    before = as_bgr(original)
+    after = as_bgr(watermarked)
+    if before.shape != after.shape:
+        raise ValueError("original and watermarked images must have matching dimensions")
+
+    difference = np.max(
+        np.abs(before.astype(np.int16) - after.astype(np.int16)),
+        axis=2,
+    ).astype(np.uint8)
+
+    return {
+        "pixel_change_mask": np.where(difference > threshold, 255, 0).astype(np.uint8),
+        "pixel_difference_intensity": difference,
+        "pixel_difference_amplified": np.clip(
+            difference.astype(np.uint16) * amplification,
+            0,
+            255,
+        ).astype(np.uint8),
+    }
+
+
 def extract_watermark(image, delta: float = WM_DELTA, nbits: int = PAYLOAD_BITS,
                       expected_size=None, mask=None, gain_search: bool = True) -> dict:
     """Recover the payload.
