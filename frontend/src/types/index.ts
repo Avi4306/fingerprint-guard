@@ -184,9 +184,19 @@ export interface InvestigationDetail extends InvestigationSummary {
   created_by: string | null;
   result: {
     visual_evidence?: VisualEvidence;
+    ai_visual_retrieval?: {
+      status: string;
+      model?: string;
+      score_type?: string;
+      threshold?: number;
+      note?: string;
+      reason?: string;
+      matches?: { source_id: string; source_title: string; similarity: number; selected?: boolean }[];
+    };
     disclaimer?: string;
     requires_review?: boolean;
     reason?: string;
+    reasons?: string[];
     matched_copy?: {
       copy_id: string;
       source_title: string;

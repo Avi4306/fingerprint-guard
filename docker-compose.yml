@@ -31,6 +31,7 @@ services:
       APP_ENV: production
       DATABASE_URL: postgresql+psycopg://fingerprint:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/fingerprint
       STORAGE_ROOT: /app/data/storage
+      LEAKPROOF_DATA_DIR: /app/data/leakproof
       CORS_ORIGINS: '["${PUBLIC_ORIGIN:-http://localhost:8080}"]'
     volumes:
       - appdata:/app/data
