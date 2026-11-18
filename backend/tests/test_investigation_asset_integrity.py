@@ -1,5 +1,8 @@
 import hashlib
+import json
 from types import SimpleNamespace
+
+import numpy as np
 
 from app.services import leak_detection
 from app.services.leak_detection import NOT_EVALUABLE
@@ -71,3 +74,20 @@ def test_tampered_source_is_rejected_before_extraction(monkeypatch):
 
     assert evidence.outcome == NOT_EVALUABLE
     assert any("source hash does not match" in note for note in evidence.notes)
+
+
+def test_investigation_json_normalization_handles_non_finite_metrics():
+    normalized = leak_detection._json_safe({
+        "psnr": float("inf"),
+        "negative": -float("inf"),
+        "invalid": np.float64("nan"),
+        "finite": np.float64(1.25),
+    })
+
+    assert normalized == {
+        "psnr": "Infinity",
+        "negative": "-Infinity",
+        "invalid": None,
+        "finite": 1.25,
+    }
+    json.dumps(normalized, allow_nan=False)

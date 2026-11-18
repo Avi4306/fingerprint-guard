@@ -88,6 +88,16 @@ def _wrap_rows(rows, style):
     return [[Paragraph(escape(str(c)), style) for c in r] for r in rows]
 
 
+def _format_metric(value, precision=1):
+    if value in ("Infinity", float("inf")):
+        return "inf"
+    if value in ("-Infinity", float("-inf")):
+        return "-inf"
+    if not isinstance(value, (int, float)):
+        return "n/a"
+    return f"{value:.{precision}f}"
+
+
 def explain_four_panel(r: dict) -> list:
     """Plain-language explanation of how the four images support (or fail to support) the conclusion."""
     v, mod = r["verdict"], r.get("modification") or {}
@@ -100,7 +110,7 @@ def explain_four_panel(r: dict) -> list:
     if "reference_vs_original" in m:
         a = m["reference_vs_original"]
         out.append(f"Panels 1 and 2: the recipient-specific copy differs from the registered original only by the invisible "
-                   f"watermark (PSNR {a['psnr']:.1f} dB, SSIM {a['ssim']:.4f}), i.e. the copies look identical to the eye "
+                   f"watermark (PSNR {_format_metric(a.get('psnr'))} dB, SSIM {_format_metric(a.get('ssim'), 4)}), i.e. the copies look identical to the eye "
                    f"but carry different fingerprints (see the amplified watermark residual below).")
     elif not rid:
         out.append("Panel 2: no recipient copy is shown because the recipient could not be reliably identified.")
@@ -115,9 +125,9 @@ def explain_four_panel(r: dict) -> list:
         if "aligned_vs_reference" in m:
             a = m["aligned_vs_reference"]
             out.append(f"Similarity of the uploaded image to the {'issued copy' if rid else 'original'} over the overlapping "
-                       f"area: PSNR {a['psnr']:.1f} dB, SSIM {a['ssim']:.3f}"
-                       + (f" (after correcting the estimated tone change: PSNR {m['aligned_tone_corrected_vs_reference']['psnr']:.1f} dB, "
-                          f"SSIM {m['aligned_tone_corrected_vs_reference']['ssim']:.3f})." if "aligned_tone_corrected_vs_reference" in m else "."))
+                       f"area: PSNR {_format_metric(a.get('psnr'))} dB, SSIM {_format_metric(a.get('ssim'), 3)}"
+                       + (f" (after correcting the estimated tone change: PSNR {_format_metric(m['aligned_tone_corrected_vs_reference'].get('psnr'))} dB, "
+                          f"SSIM {_format_metric(m['aligned_tone_corrected_vs_reference'].get('ssim'), 3)})." if "aligned_tone_corrected_vs_reference" in m else "."))
     else:
         out.append("Panel 3 is unavailable because the uploaded image could not be aligned to the original "
                    f"({al.get('reason', 'unknown reason')}).")
@@ -265,7 +275,11 @@ def generate_report(
                            ("aligned_vs_reference", "Suspicious (aligned, overlap) vs " + ("issued copy" if v.get("recipient_id") else "original")),
                            ("aligned_tone_corrected_vs_reference", "  ... after estimated tone correction")]:
             if key in m:
-                rows.append([label, "inf" if m[key]["psnr"] == float("inf") else f"{m[key]['psnr']:.1f}", f"{m[key]['ssim']:.4f}"])
+                rows.append([
+                    label,
+                    _format_metric(m[key].get("psnr")),
+                    _format_metric(m[key].get("ssim"), 4),
+                ])
         if "visible_fraction" in m:
             rows.append(["Visible fraction of the original frame", f"{m['visible_fraction'] * 100:.0f}%", ""])
         s += [Spacer(1, 4), _table(rows, [10 * cm, 3 * cm, 3 * cm])]

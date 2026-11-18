@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import asdict, dataclass, field
 import tempfile
 from pathlib import Path
@@ -38,6 +39,23 @@ DISCLAIMER = (
     "Detection confidence is evidence, not proof of identity or wrong doing. "
     "Confirm independently before taking any action against anyone."
 )
+
+
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return _json_safe(value.tolist())
+    if isinstance(value, np.generic):
+        return _json_safe(value.item())
+    if isinstance(value, float):
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        if math.isnan(value):
+            return None
+    return value
 
 
 @dataclass
@@ -820,7 +838,12 @@ def run_investigation(
         evidence.outcome != NOT_EVALUABLE for evidence in evidences
     ):
         if not within_limit:
-            reasons = ["Image exceeded the pixel limit; source matching and watermark attribution were not run."]
+            reasons = [
+                f"Image has {info.width * info.height:,} pixels, above the "
+                f"{pixel_limit:,}-pixel investigation limit. Source matching and "
+                "watermark attribution were not run. Reduce the image dimensions "
+                "or raise WATERMARK_MAX_PIXELS up to the 40,000,000-pixel upload limit."
+            ]
         elif visual_retrieval.get("status") == "unavailable":
             reasons = [
                 "Visual source matching was unavailable, so recipient-copy attribution was not run.",
@@ -1150,7 +1173,7 @@ def run_investigation(
                 "images": {},
             }
 
-    result = {
+    result = _json_safe({
         "reasons": decision.reasons,
         "disclaimer": DISCLAIMER,
         "requires_review": True,
@@ -1166,7 +1189,7 @@ def run_investigation(
         "modification_analysis": modification_output,
         "image_forensics": forensics_output,
         "visual_evidence": visuals_output,
-    }
+    })
 
     investigation = Investigation(
         id=investigation_id,

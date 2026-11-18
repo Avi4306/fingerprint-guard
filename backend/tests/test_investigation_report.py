@@ -132,3 +132,28 @@ def test_unattributed_source_watermark_rankings_are_included_as_candidates(tmp_p
         concise=True,
     )
     assert pdf.startswith(b"%PDF")
+
+
+def test_report_formats_json_safe_infinite_psnr(tmp_path):
+    storage = LocalStorage(tmp_path / "storage")
+    investigation = _investigation(storage)
+    investigation.result = {
+        "modification_analysis": {
+            "metrics": {
+                "aligned_vs_reference": {
+                    "psnr": "Infinity",
+                    "ssim": 1.0,
+                },
+            },
+        },
+    }
+
+    pdf = generate_investigation_report(
+        investigation,
+        _EmptySession(),
+        storage,
+        sections=["visual_comparison"],
+        concise=True,
+    )
+
+    assert pdf.startswith(b"%PDF")

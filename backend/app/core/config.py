@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:5173"]
 
     watermark_secret: str = ""
-    watermark_max_pixels: int = 8_000_000
+    watermark_max_pixels: int = 40_000_000
 
     investigation_max_sources: int = 50
     investigation_max_copy_hashes: int = 2000
