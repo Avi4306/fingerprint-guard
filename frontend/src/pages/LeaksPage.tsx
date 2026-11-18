@@ -14,7 +14,7 @@ interface SourceRow {
 }
 
 const FALLBACK_DISCLAIMER =
-  "Detection confidence is evidence, not proof of identity or wrongdoing. Confirm independently before taking any action against anyone.";
+  "Detection confidence is evidence, not proof of identity or wrong doing. Confirm independently before taking any action against anyone.";
 
 export function LeaksPage() {
   const list = useAsync(() => apiGet<InvestigationSummary[]>("/investigations"), []);
