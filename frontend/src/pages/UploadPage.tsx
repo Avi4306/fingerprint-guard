@@ -171,7 +171,11 @@ function SourceDetail({ image }: { image: ImageRecord }) {
                     <td className="td font-medium">{copy.recipient_name}</td>
                     <td className="td font-mono text-xs">{copy.recipient_reference}</td>
                     <td className="td">
-                      <StatusBadge ok={copy.scheme === "rs"} okText="RS" badText={copy.scheme} />
+                      <StatusBadge
+                        ok={copy.scheme === "dct-qim-v3" || copy.scheme === "rs"}
+                        okText={copy.scheme === "rs" ? "RS" : "DCT-QIM"}
+                        badText={copy.scheme}
+                      />
                     </td>
                     <td className="td tabular-nums">{fixed(copy.psnr_db, 1)}</td>
                     <td className="td text-xs">{formatDate(copy.created_at)}</td>

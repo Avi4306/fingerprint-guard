@@ -203,20 +203,58 @@ class Trial:
     score: Score
     psnr_db: float | None
     runtime_ms: float
+    direct_score: Score | None = None
+
 
 
 def bits_of(payload: str) -> list[int]:
     return [int(bit) for bit in fingerprint_to_bits(payload)]
 
 
-def _extract_bits(rgb: np.ndarray, delta: float) -> tuple[list[int], float]:
+
+def _extract_bits(
+    rgb: np.ndarray,
+    delta: float,
+    reference: np.ndarray | None = None,
+) -> tuple[list[int], float]:
     bgr = cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2BGR)
 
-    extracted = extract_watermark(
-        bgr,
-        delta=delta,
-        nbits=64,
-    )
+    if reference is not None:
+        from leakproof.modules.alignment import align
+
+        reference_bgr = cv2.cvtColor(
+            np.ascontiguousarray(reference),
+            cv2.COLOR_RGB2BGR,
+        )
+
+        alignment = align(bgr, reference_bgr)
+        print(
+    "[ALIGN DEBUG]",
+    "ok:", alignment["ok"],
+    "inliers:", alignment["inliers"],
+    "inlier_ratio:", alignment["inlier_ratio"],
+    "reproj_rmse:", alignment["reproj_rmse"],
+    "reason:", alignment["reason"],
+    "geometry:", alignment["geometry"],
+)
+
+        if not alignment["ok"]:
+            raise ValueError(
+                f"Geometric alignment failed: {alignment['reason']}"
+            )
+
+        extracted = extract_watermark(
+            alignment["warped"],
+            delta=delta,
+            nbits=64,
+            mask=alignment["mask"],
+        )
+    else:
+        extracted = extract_watermark(
+            bgr,
+            delta=delta,
+            nbits=64,
+        )
 
     bits = np.asarray(extracted["bits"], dtype=np.uint8).reshape(-1).tolist()
     confidence = float(extracted.get("coherence", 0.0))
@@ -224,15 +262,21 @@ def _extract_bits(rgb: np.ndarray, delta: float) -> tuple[list[int], float]:
     return bits, confidence
 
 
+
 def score_payload(
     rgb: np.ndarray,
     target_bits: list[int],
     threshold: float,
     delta: float,
+    reference: np.ndarray | None = None,
 ) -> Score:
     """Extract the DCT-QIM payload and compare it with the known fingerprint."""
     try:
-        decoded_bits, confidence = _extract_bits(rgb, delta)
+        decoded_bits, confidence = _extract_bits(
+            rgb,
+            delta,
+            reference=reference,
+        )
 
         if len(decoded_bits) != len(target_bits):
             raise ValueError("Extracted payload has an unexpected length")
@@ -261,9 +305,11 @@ def score_payload(
         )
 
 
+
 def _run_trial(
     spec: AttackSpec,
     marked: np.ndarray,
+    original: np.ndarray,
     target: list[int],
     level: float,
     rng: np.random.Generator,
@@ -273,7 +319,24 @@ def _run_trial(
     started = perf_counter()
 
     attacked = spec.apply(marked, level, rng)
-    score = score_payload(attacked, target, threshold, delta)
+
+    direct_score = score_payload(
+        attacked,
+        target,
+        threshold,
+        delta,
+    )
+
+    if spec.name in {"crop", "resize", "rotate", "perspective"}:
+        score = score_payload(
+            attacked,
+            target,
+            threshold,
+            delta,
+            reference=original,
+        )
+    else:
+        score = direct_score
 
     elapsed_ms = (perf_counter() - started) * 1000.0
 
@@ -282,12 +345,19 @@ def _run_trial(
         value = psnr(marked, attacked)
         quality = value if math.isfinite(value) else None
 
-    return Trial(score=score, psnr_db=quality, runtime_ms=elapsed_ms)
+    return Trial(
+        score=score,
+        psnr_db=quality,
+        runtime_ms=elapsed_ms,
+        direct_score=direct_score,
+    )
+
 
 
 def _aggregate(spec: AttackSpec, level: float, runs: list[Trial]) -> dict[str, Any]:
     n = len(runs)
     qualities = [r.psnr_db for r in runs if r.psnr_db is not None]
+    direct = [r.direct_score for r in runs if r.direct_score is not None]
 
     return {
         "level": float(level),
@@ -297,9 +367,13 @@ def _aggregate(spec: AttackSpec, level: float, runs: list[Trial]) -> dict[str, A
         "recovery_rate": sum(r.score.exact for r in runs) / n,
         "detection_rate": sum(r.score.detected for r in runs) / n,
         "mean_confidence": float(np.mean([r.score.confidence for r in runs])),
+        "direct_mean_ber": float(np.mean([s.ber for s in direct])) if direct else None,
+        "direct_recovery_rate": sum(s.exact for s in direct) / len(direct) if direct else None,
+        "direct_detection_rate": sum(s.detected for s in direct) / len(direct) if direct else None,
         "mean_psnr_db": float(np.mean(qualities)) if qualities else None,
         "mean_runtime_ms": float(np.mean([r.runtime_ms for r in runs])),
         "errors": sum(r.score.failed for r in runs),
+        "direct_errors": sum(s.failed for s in direct),
     }
 
 
@@ -344,6 +418,7 @@ def run_suite(
                     _run_trial(
                         spec,
                         marked,
+                        original,
                         target,
                         level,
                         rng,
