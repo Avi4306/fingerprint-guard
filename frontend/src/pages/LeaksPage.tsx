@@ -193,7 +193,11 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
   const sources = (detail.result.sources ?? []) as SourceRow[];
   const disclaimer = typeof detail.result.disclaimer === "string" ? detail.result.disclaimer : FALLBACK_DISCLAIMER;
   const reason = typeof detail.result.reason === "string" ? detail.result.reason : null;
+  const decisionReasons = Array.isArray(detail.result.reasons)
+    ? detail.result.reasons.filter((item): item is string => typeof item === "string")
+    : [];
   const matchedCopy = detail.result.matched_copy;
+  const visualMatches = detail.result.ai_visual_retrieval;
 
   return (
     <div className="space-y-4">
@@ -209,6 +213,11 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
           </div>
         </div>
         {reason && <p className="text-sm text-slate-700">{reason}</p>}
+        {decisionReasons.length > 0 && (
+          <ul className="list-disc space-y-1 pl-5 text-sm text-slate-700">
+            {decisionReasons.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}
+          </ul>
+        )}
         {matchedCopy && (detail.verdict === "exact_copy_match" || detail.verdict === "probable_source") && (
           <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3">
             <h2 className="text-sm font-semibold text-emerald-950">Matched copy details</h2>
@@ -237,6 +246,36 @@ function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
         </dl>
       </section>
       <VisualEvidenceGallery detail={detail} />
+      {visualMatches && (
+        <section className="card space-y-3">
+          <div>
+            <h2 className="font-semibold">AI visual source candidates</h2>
+            <p className="text-xs text-slate-500">
+              {visualMatches.model ?? "Visual model"} · scores are similarity, not probabilities. Sources above the threshold are checked for recipient fingerprints.
+            </p>
+          </div>
+          {visualMatches.status === "completed" && visualMatches.matches?.length ? (
+            <ol className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+              {visualMatches.matches.map((match, index) => (
+                <li key={match.source_id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+                  <span><span className="mr-2 text-xs text-slate-400">#{index + 1}</span>{match.source_title}</span>
+                  <span className="flex shrink-0 items-center gap-3 text-xs">
+                    <span className="tabular-nums text-slate-600">{fixed(match.similarity, 3)}</span>
+                    <span className={match.selected ? "text-emerald-700" : "text-slate-400"}>
+                      {match.selected ? "Fingerprint checked" : "Below threshold"}
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className="text-sm text-slate-500">
+              {visualMatches.reason ?? "No visual candidates were available."}
+            </p>
+          )}
+          {visualMatches.note && <p className="text-xs text-slate-500">{visualMatches.note}</p>}
+        </section>
+      )}
       {sources.length > 0 && (
 
         <section className="card overflow-x-auto">

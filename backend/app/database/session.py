@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import settings
@@ -27,6 +27,20 @@ def init_db() -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
 
     Base.metadata.create_all(bind=engine)
+
+    # create_all creates new tables but does not add fields to existing ones.
+    # This additive migration upgrades databases created before signed issuance
+    # records were added to fingerprint copies.
+    columns = {
+        column["name"]
+        for column in inspect(engine).get_columns("fingerprint_copies")
+    }
+    if "issuance_record" not in columns:
+        with engine.begin() as connection:
+            connection.execute(text(
+                "ALTER TABLE fingerprint_copies "
+                "ADD COLUMN issuance_record JSON"
+            ))
 
 
 def get_db() -> Iterator[Session]:

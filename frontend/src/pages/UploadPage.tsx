@@ -142,6 +142,7 @@ function SourceDetail({ image }: { image: ImageRecord }) {
       <DistributePanel
         sourceId={image.id}
         recipients={recipients.data ?? []}
+        copies={copies.data ?? []}
         loadingRecipients={recipients.loading}
         onDone={() => copies.reload()}
       />
@@ -224,11 +225,13 @@ function DownloadCopy({ copy }: { copy: FingerprintCopy }) {
 function DistributePanel({
   sourceId,
   recipients,
+  copies,
   loadingRecipients,
   onDone,
 }: {
   sourceId: string;
   recipients: Recipient[];
+  copies: FingerprintCopy[];
   loadingRecipients: boolean;
   onDone: () => void;
 }) {
@@ -236,6 +239,9 @@ function DistributePanel({
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<EmbedResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const legacyRecipientIds = new Set(
+    copies.filter((copy) => copy.scheme !== "dct-qim-v3").map((copy) => copy.recipient_id),
+  );
 
   const toggle = (id: string) =>
     setPicked((prev) => {
@@ -269,7 +275,7 @@ function DistributePanel({
       <div>
         <h2 className="font-semibold">Create copies for recipients</h2>
         <p className="text-sm text-slate-500">
-          Each recipient gets a copy with a unique, invisible fingerprint. Recipients that already have a copy are skipped.
+          Each recipient gets a unique fingerprinted copy. Select recipients with a legacy copy to replace it with the current DCT-QIM format, then download and redistribute the new file. Previously downloaded legacy files remain unchanged.
         </p>
       </div>
       {loadingRecipients && <p className="text-sm text-slate-500">Loading recipients…</p>}
@@ -290,6 +296,9 @@ function DistributePanel({
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium">{r.display_name}</span>
                   <span className="block truncate font-mono text-xs text-slate-400">{r.reference}</span>
+                  {legacyRecipientIds.has(r.id) && (
+                    <span className="block text-xs font-medium text-amber-700">Legacy copy · will be replaced</span>
+                  )}
                 </span>
                 <span className="text-xs text-slate-500">{r.copy_count} copies</span>
               </label>
@@ -299,14 +308,17 @@ function DistributePanel({
       )}
       <div className="flex flex-wrap items-center gap-3">
         <button type="button" className="btn-primary" disabled={picked.size === 0 || busy} onClick={distribute}>
-          {busy ? "Creating copies…" : `Create ${picked.size || ""} cop${picked.size === 1 ? "y" : "ies"}`}
+          {busy ? "Creating copies…" : `Create / upgrade ${picked.size || ""} cop${picked.size === 1 ? "y" : "ies"}`}
         </button>
       </div>
       {error && <Notice tone="error">{error}</Notice>}
       {result && (
         <Notice tone="success">
           Created {result.created_count} new cop{result.created_count === 1 ? "y" : "ies"}
-          {result.skipped_count > 0 && `, skipped ${result.skipped_count} that already existed`}.
+          {result.skipped_count > 0 && `, skipped ${result.skipped_count} current copies`}.
+          {result.results.some((item) => item.reason?.startsWith("Reissued as")) && (
+            <> Legacy copies were replaced. Download and redistribute the new files; old distributed files are not updated.</>
+          )}
         </Notice>
       )}
     </section>

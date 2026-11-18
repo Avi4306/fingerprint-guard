@@ -6,16 +6,21 @@ original, which lets the DCT watermark be read after crop / rotation / screensho
 torch/torchvision are imported lazily: without them pixel + SIFT still work and
 `resnet_available()` returns False.
 """
+import hashlib
+import json
+import os
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-import json
-
 from leakproof.config import PATHS, RESNET_KNOWN_THRESHOLD, SIFT_KNOWN_INLIERS
 
 _DEFAULT_THR = {"resnet": RESNET_KNOWN_THRESHOLD, "sift": SIFT_KNOWN_INLIERS, "pixel": 0.9}
+RESNET_WEIGHTS = Path(os.getenv(
+    "RESNET18_WEIGHTS_PATH",
+    str(Path(__file__).resolve().parents[2] / "models" / "resnet18-f37072fd.pth"),
+))
 
 
 def thresholds(path=None) -> dict:
@@ -134,7 +139,7 @@ def align_to_reference(suspicious, reference, min_inliers: int = 12):
 def resnet_available() -> bool:
     try:
         import torch, torchvision  # noqa: F401
-        return True
+        return RESNET_WEIGHTS.is_file()
     except Exception:
         return False
 
@@ -146,8 +151,16 @@ class ResNetEmbedder:
         import torch
         from torchvision import models
         self.torch = torch
-        weights = models.ResNet18_Weights.DEFAULT       # downloads once, then cached
-        model = models.resnet18(weights=weights)
+        if not RESNET_WEIGHTS.is_file():
+            raise FileNotFoundError(f"Local ResNet-18 weights not found: {RESNET_WEIGHTS}")
+        with RESNET_WEIGHTS.open("rb") as weights_file:
+            digest = hashlib.file_digest(weights_file, "sha256").hexdigest()
+        if digest != "f37072fd47e89c5e827621c5baffa7500819f7896bbacec160b1a16c560e07ec":
+            raise ValueError("Local ResNet-18 weights failed the expected SHA-256 check")
+        weights = models.ResNet18_Weights.DEFAULT
+        model = models.resnet18(weights=None)
+        state_dict = torch.load(RESNET_WEIGHTS, map_location="cpu", weights_only=True)
+        model.load_state_dict(state_dict)
         model.fc = torch.nn.Identity()
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = model.eval().to(self.device)
