@@ -189,7 +189,7 @@ function VisualEvidenceGallery({ detail }: { detail: InvestigationDetail }) {
     </section>
   );
 }
-function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
+export function InvestigationReport({ detail }: { detail: InvestigationDetail }) {
   const sources = (detail.result.sources ?? []) as SourceRow[];
   const disclaimer = typeof detail.result.disclaimer === "string" ? detail.result.disclaimer : FALLBACK_DISCLAIMER;
   const reason = typeof detail.result.reason === "string" ? detail.result.reason : null;

@@ -5,7 +5,7 @@ Fingerprint Guard gives each recipient of an image a unique, invisible fingerpri
 The system has three parts:
 
 - **Fingerprinting.** Each copy carries a hidden payload, embedded either with a classical spread-spectrum watermark or with a trained neural encoder and decoder (HiDDeN-style).
-- **Robustness testing.** Common edits (JPEG, WebP, resize, crop, blur, noise, screenshot-style re-capture) can be applied to a copy to measure whether its fingerprint survives.
+- **Robustness testing.** Common edits (JPEG, WebP, resize, crop, blur, noise, screenshot-style re-capture) can be applied to a copy to measure whether its fingerprint survives. Each attack level can preview its deterministic first trial and send that exact image into leak detection for a full investigation report.
 - **Leak investigation.** A suspected leaked image is checked against exact hashes, the watermark decoder, and a recipient code book. The verdict is evidence for human review.
 - **AI visual retrieval.** A locally stored pretrained ImageNet ResNet-18 ranks up to five registered source images. Sources at or above the configured similarity threshold proceed to watermark and recipient-copy analysis; the AI score itself never identifies a recipient. The weights are stored at `backend/models/resnet18-f37072fd.pth` and included in the backend image.
 - **Legacy copies.** Copies marked `rs` use a retired fingerprint format and cannot be attributed by the current DCT-QIM detector. Select those recipients on the source distribution page and use **Create / upgrade** to replace the stored copy; download and redistribute the replacement. The previous file is archived, but copies already downloaded by recipients are not changed.

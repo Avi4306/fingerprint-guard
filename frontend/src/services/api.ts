@@ -74,6 +74,19 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
   return handle<T>(res, path !== "/auth/login");
 }
 
+export async function apiPostBlob(path: string, body: unknown): Promise<Blob> {
+  const res = await fetch(`${BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    if (res.status === 401 && onUnauthorized) onUnauthorized();
+    throw new ApiError(res.status, await errorMessage(res));
+  }
+  return res.blob();
+}
+
 export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
   // No Content-Type header: the browser sets the multipart boundary itself.
   const res = await fetch(`${BASE}${path}`, { method: "POST", headers: authHeaders(), body: form });

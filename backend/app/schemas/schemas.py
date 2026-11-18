@@ -153,6 +153,13 @@ class RobustnessRequest(BaseModel):
     seed: int = Field(default=0, ge=0, le=2**31 - 1)
 
 
+class RobustnessPreviewRequest(BaseModel):
+    copy_id: str = Field(min_length=1, max_length=36)
+    attack: str = Field(min_length=1, max_length=32)
+    level: float
+    seed: int = Field(default=0, ge=0, le=2**31 - 1)
+
+
 class AttackOut(BaseModel):
     name: str
     label: str

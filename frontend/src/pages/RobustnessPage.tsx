@@ -1,10 +1,18 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { Notice, StatusBadge } from "../components/ui";
 import { useAsync } from "../hooks/useAsync";
-import { ApiError, apiGet, apiPost } from "../services/api";
-import type { Attack, CollusionReport, FingerprintCopy, RobustnessReport } from "../types";
+import { ApiError, apiGet, apiPost, apiPostBlob, apiUpload } from "../services/api";
+import type { Attack, CollusionReport, FingerprintCopy, InvestigationDetail, RobustnessReport } from "../types";
 import { fixed, percent } from "../utils/format";
+import { InvestigationReport } from "./LeaksPage";
+
+interface PreviewTarget {
+  attackName: string;
+  attackLabel: string;
+  level: number;
+  levelLabel: string;
+}
 
 export function RobustnessPage() {
   const { can } = useAuth();
@@ -19,8 +27,7 @@ export function RobustnessPage() {
       <div>
         <h1 className="text-2xl font-semibold">Robustness testing</h1>
         <p className="text-sm text-slate-500">
-          Apply common edits to a copy and measure whether its fingerprint still survives. Results are summary
-          statistics only: the payload is never displayed.
+          Apply common edits and measure fingerprint recovery. Preview a deterministic trial sample for any attack level, then run leak detection on that exact image. The payload is never displayed.
         </p>
       </div>
       <SingleCopyTest copies={copies.data ?? []} attacks={attacks.data ?? []} />
@@ -35,6 +42,7 @@ function SingleCopyTest({ copies, attacks }: { copies: FingerprintCopy[]; attack
   const [trials, setTrials] = useState(3);
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<RobustnessReport | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const toggle = (name: string) =>
@@ -49,6 +57,7 @@ function SingleCopyTest({ copies, attacks }: { copies: FingerprintCopy[]; attack
     setBusy(true);
     setError(null);
     setReport(null);
+    setPreviewTarget(null);
     try {
       setReport(
         await apiPost<RobustnessReport>("/robustness/test", {
@@ -152,7 +161,23 @@ function SingleCopyTest({ copies, attacks }: { copies: FingerprintCopy[]; attack
                 <tbody className="divide-y divide-slate-100">
                   {attack.levels.map((lv) => (
                     <tr key={lv.level}>
-                      <td className="td">{lv.label}</td>
+                      <td className="td">
+                        <div className="flex items-center gap-2">
+                          <span>{lv.label}</span>
+                          <button
+                            type="button"
+                            className="btn-secondary px-2 py-1 text-xs"
+                            onClick={() => setPreviewTarget({
+                              attackName: attack.name,
+                              attackLabel: attack.label,
+                              level: lv.level,
+                              levelLabel: lv.label,
+                            })}
+                          >
+                            Preview
+                          </button>
+                        </div>
+                      </td>
                       <td className="td tabular-nums">{percent(lv.recovery_rate)}</td>
                       <td className="td tabular-nums">{percent(lv.detection_rate)}</td>
                       <td className="td tabular-nums">{fixed(lv.mean_ber, 3)}</td>
@@ -164,8 +189,102 @@ function SingleCopyTest({ copies, attacks }: { copies: FingerprintCopy[]; attack
               </table>
             </div>
           ))}
+          {previewTarget && (
+            <AttackPreview copyId={copyId} target={previewTarget} onClose={() => setPreviewTarget(null)} />
+          )}
         </div>
       )}
+    </section>
+  );
+}
+
+function AttackPreview({
+  copyId,
+  target,
+  onClose,
+}: {
+  copyId: string;
+  target: PreviewTarget;
+  onClose: () => void;
+}) {
+  const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [investigating, setInvestigating] = useState(false);
+  const [detail, setDetail] = useState<InvestigationDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setLoading(true);
+    setError(null);
+    setDetail(null);
+    setPreviewBlob(null);
+    setPreviewUrl(null);
+
+    void apiPostBlob("/robustness/preview", {
+      copy_id: copyId,
+      attack: target.attackName,
+      level: target.level,
+      seed: 0,
+    }).then((blob) => {
+      if (cancelled) return;
+      objectUrl = URL.createObjectURL(blob);
+      setPreviewBlob(blob);
+      setPreviewUrl(objectUrl);
+    }).catch((err) => {
+      if (!cancelled) setError(err instanceof ApiError ? err.message : "Could not create the attack preview.");
+    }).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [copyId, target.attackName, target.level]);
+
+  const investigate = async () => {
+    if (!previewBlob) return;
+    setInvestigating(true);
+    setError(null);
+    setDetail(null);
+    try {
+      const form = new FormData();
+      form.append("file", previewBlob, `${target.attackName}-${target.level}.png`);
+      setDetail(await apiUpload<InvestigationDetail>("/leaks/detect", form));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Leak detection could not analyze this attack sample.");
+    } finally {
+      setInvestigating(false);
+    }
+  };
+
+  return (
+    <section className="card space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="font-semibold">{target.attackLabel} · {target.levelLabel}</h3>
+          <p className="text-xs text-slate-500">Trial 1 sample. Leak detection below analyzes this exact PNG.</p>
+        </div>
+        <button type="button" className="btn-secondary px-3 py-1 text-xs" onClick={onClose}>Close</button>
+      </div>
+      {loading && <p className="text-sm text-slate-500">Creating preview…</p>}
+      {error && <Notice tone="error">{error}</Notice>}
+      {previewUrl && (
+        <div className="space-y-3">
+          <img
+            src={previewUrl}
+            alt={`${target.attackLabel} attack result at ${target.levelLabel}`}
+            className="max-h-[32rem] max-w-full rounded-lg border border-slate-200 object-contain"
+          />
+          <button type="button" className="btn-primary" disabled={investigating} onClick={() => void investigate()}>
+            {investigating ? "Running leak detection…" : "Run leak detection on this image"}
+          </button>
+        </div>
+      )}
+      {detail && <InvestigationReport detail={detail} />}
     </section>
   );
 }

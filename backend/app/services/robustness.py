@@ -353,6 +353,25 @@ def _run_trial(
     )
 
 
+def make_attack_sample(
+    *,
+    marked: np.ndarray,
+    attack_name: str,
+    level: float,
+    seed: int,
+) -> np.ndarray:
+    """Recreate trial zero for one attack level using the robustness suite RNG."""
+    if attack_name not in ATTACKS:
+        raise ValueError(f"Unknown attack: {attack_name}")
+    spec = ATTACKS[attack_name]
+    try:
+        level_index = spec.levels.index(float(level))
+    except ValueError as exc:
+        raise ValueError(f"Unsupported level {level:g} for attack {attack_name}") from exc
+    rng = np.random.default_rng([seed, _ATTACK_INDEX[attack_name], level_index, 0])
+    return spec.apply(marked, float(level), rng)
+
+
 
 def _aggregate(spec: AttackSpec, level: float, runs: list[Trial]) -> dict[str, Any]:
     n = len(runs)

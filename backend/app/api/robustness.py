@@ -1,6 +1,6 @@
 from math import isfinite
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -13,14 +13,15 @@ from app.schemas.schemas import (
     CollusionReport,
     CollusionRequest,
     RobustnessReport,
+    RobustnessPreviewRequest,
     RobustnessRequest,
 )
 from app.services.auth import ADMIN, INVESTIGATOR, VIEWER
 from app.services.fingerprint_service import WatermarkError
 from leakproof.config import WM_VERSION
-from app.services.robustness import ATTACKS, combine_copies, run_suite, score_colluders
+from app.services.robustness import ATTACKS, combine_copies, make_attack_sample, run_suite, score_colluders
 from app.services.storage import StorageBackend, get_storage
-from app.utils.imaging import decode_raster
+from app.utils.imaging import RasterImage, decode_raster, encode_png
 
 router = APIRouter(prefix="/robustness", tags=["robustness"])
 
@@ -154,6 +155,45 @@ def run_robustness_test(
         trials=payload.trials,
         detection_threshold=payload.detection_threshold,
         **result,
+    )
+
+
+@router.post(
+    "/preview",
+    dependencies=[Depends(limit_for_user("robustness", lambda: settings.robustness_rate_limit))],
+)
+def preview_attack(
+    payload: RobustnessPreviewRequest,
+    _user: User = Depends(require_role(INVESTIGATOR)),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+):
+    """Return the exact deterministic first trial sample for an attack and level."""
+    copy = db.get(FingerprintCopy, payload.copy_id)
+    if copy is None or not copy.storage_key:
+        raise HTTPException(status_code=404, detail="Fingerprint copy not found")
+    if payload.attack not in ATTACKS:
+        raise HTTPException(status_code=422, detail=f"Unknown attack: {payload.attack}")
+
+    marked = decode_raster(storage.get(copy.storage_key)).rgb
+    try:
+        attacked = make_attack_sample(
+            marked=marked,
+            attack_name=payload.attack,
+            level=payload.level,
+            seed=payload.seed,
+        )
+        image_data = encode_png(RasterImage(rgb=attacked, alpha=None))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return Response(
+        content=image_data,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
