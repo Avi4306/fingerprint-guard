@@ -69,7 +69,10 @@ def correlate(warped_bgr, mask, original_bgr, copies: dict, seed: int = 7) -> di
     Wy = rs(_y(warped_bgr))
     h, w = O.shape
     m = rs(mask.astype(np.uint8), cv2.INTER_NEAREST) > 0
-    D = {k: rs(_y(c) - _y(original_bgr)) for k, c in copies.items()}
+    D = {}
+    for k, c in copies.items():
+        c_bgr = c if c.shape[:2] == (H0, W0) else cv2.resize(c, (W0, H0), interpolation=cv2.INTER_AREA)
+        D[k] = rs(_y(c_bgr) - _y(original_bgr))
     # drop exact clipping / unusable pixels
     sat = (Wy < 3) | (Wy > 252) | (O < 3) | (O > 252)
     rng = np.random.default_rng(seed)
@@ -141,8 +144,15 @@ def correlate(warped_bgr, mask, original_bgr, copies: dict, seed: int = 7) -> di
     # 4) null: same candidates, shifted by whole 8x8 blocks (right carriers, wrong bits)
     null = []
     shifts = []
-    while len(shifts) < N_NULL:
-        dy, dx = int(rng.integers(3, max(4, h // 8 - 2))) * 8, int(rng.integers(3, max(4, w // 8 - 2))) * 8
+    max_dy = max(4, h // 8 - 2)
+    max_dx = max(4, w // 8 - 2)
+    total_possible = (max_dy - 1) * (max_dx - 1)
+    target_shifts = min(N_NULL, max(1, total_possible))
+    attempts = 0
+    while len(shifts) < target_shifts and attempts < 200:
+        attempts += 1
+        dy = int(rng.integers(1, max_dy)) * 8
+        dx = int(rng.integers(1, max_dx)) * 8
         if (dy, dx) not in shifts:
             shifts.append((dy, dx))
     for dy, dx in shifts:

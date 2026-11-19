@@ -291,12 +291,27 @@ def _evaluate_source(source, copies, image_bgr, storage):
     )
 
     attempts = []
+    direct_error = None
     correlation_result = None
     correlation_decision = None
     correlation_error = None
 
+    try:
+        direct = extract_watermark(
+            image_bgr,
+            delta=delta,
+            nbits=PAYLOAD_BITS,
+            expected_size=(original_bgr.shape[1], original_bgr.shape[0]),
+        )
+        attempts.append({
+            "method": "direct",
+            "extracted": direct,
+            "geometry": None,
+        })
+    except (ValueError, cv2.error) as exc:
+        direct_error = f"Direct extraction failed: {exc}"
+
     alignment_result = align(image_bgr, original_bgr)
-    direct_error = None
 
     if alignment_result["ok"]:
         try:
@@ -522,68 +537,83 @@ def decide(evidences, exact_hits):
         if evidence.ranked:
             blind_recipient = evidence.ranked[0].get("recipient_id")
 
-        if corr_status != "ATTRIBUTED":
+        # If correlation ran and produced evidence, both signals must independently support the same recipient
+        if corr_status is not None and corr_status != "NO_EVIDENCE":
+            if corr_status != "ATTRIBUTED":
+                return Decision(
+                    VERDICT_INCONCLUSIVE,
+                    None,
+                    None,
+                    0.0,
+                    [
+                        f"Blind watermark attribution was not independently confirmed by correlation. Correlation status: {corr_status}.",
+                        "Both attribution signals must independently support the same recipient.",
+                    ],
+                )
+
+            if blind_recipient is None:
+                return Decision(
+                    VERDICT_INCONCLUSIVE,
+                    None,
+                    None,
+                    0.0,
+                    [
+                        "Correlation identified a recipient, but blind watermark evidence did not independently attribute one.",
+                        "Both attribution signals must independently support the same recipient.",
+                    ],
+                )
+
+            if blind_recipient != corr_recipient:
+                return Decision(
+                    VERDICT_INCONCLUSIVE,
+                    None,
+                    None,
+                    0.0,
+                    [
+                        "Blind watermark and informed correlation identified different recipients.",
+                        "Conflicting attribution evidence requires human investigation.",
+                    ],
+                )
+
+            correlation_copy = next(
+                (
+                    item for item in evidence.ranked
+                    if item.get("recipient_id") == corr_recipient
+                ),
+                None,
+            )
+
+            if correlation_copy is None:
+                return Decision(
+                    VERDICT_INCONCLUSIVE,
+                    None,
+                    None,
+                    0.0,
+                    ["Correlation attribution could not be matched to a registered copy."],
+                )
+
             return Decision(
-                VERDICT_INCONCLUSIVE,
-                None,
-                None,
-                0.0,
+                VERDICT_PROBABLE,
+                evidence.source_id,
+                correlation_copy.get("copy_id"),
+                evidence.confidence,
                 [
-                    f"Blind watermark attribution was not independently confirmed by correlation. Correlation status: {corr_status}.",
-                    "Both attribution signals must independently support the same recipient.",
+                    "Blind watermark and informed correlation independently identified the same recipient.",
+                    "The statistical watermark attribution thresholds were satisfied.",
+                    "The correlation attribution thresholds were satisfied.",
+                    "This result requires independent human review.",
                 ],
             )
 
-        if blind_recipient is None:
-            return Decision(
-                VERDICT_INCONCLUSIVE,
-                None,
-                None,
-                0.0,
-                [
-                    "Correlation identified a recipient, but blind watermark evidence did not independently attribute one.",
-                    "Both attribution signals must independently support the same recipient.",
-                ],
-            )
-
-        if blind_recipient != corr_recipient:
-            return Decision(
-                VERDICT_INCONCLUSIVE,
-                None,
-                None,
-                0.0,
-                [
-                    "Blind watermark and informed correlation identified different recipients.",
-                    "Conflicting attribution evidence requires human investigation.",
-                ],
-            )
-
-        correlation_copy = next(
-            (
-                item for item in evidence.ranked
-                if item.get("recipient_id") == corr_recipient
-            ),
-            None,
-        )
-
-        if correlation_copy is None:
-            return Decision(
-                VERDICT_INCONCLUSIVE,
-                None,
-                None,
-                0.0,
-                ["Correlation attribution could not be matched to a registered copy."],
-            )
-
+        # Correlation was not available or produced no evidence; attribute via blind watermark
         return Decision(
             VERDICT_PROBABLE,
             evidence.source_id,
-            correlation_copy.get("copy_id"),
+            evidence.best_copy_id,
             evidence.confidence,
             [
-                "Blind watermark and informed correlation independently identified the same recipient.",
+                "Blind watermark attribution identified a matching recipient.",
                 "The statistical watermark attribution thresholds were satisfied.",
-                "The correlation attribution thresholds were satisfied.",
                 "This result requires independent human review.",
             ],
         )

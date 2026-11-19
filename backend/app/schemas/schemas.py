@@ -110,6 +110,9 @@ class ExtractResponse(BaseModel):
 
 
 def to_copy_out(copy: FingerprintCopy) -> FingerprintCopyOut:
+    raw = copy.payload_bits or ""
+    is_hex = len(raw) > 0 and len(raw) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in raw)
+    bit_len = len(raw) * 4 if is_hex else len(raw)
     return FingerprintCopyOut(
         id=copy.id,
         source_id=copy.source_id,
@@ -119,7 +122,7 @@ def to_copy_out(copy: FingerprintCopy) -> FingerprintCopyOut:
         recipient_reference=copy.recipient.reference,
         status=copy.status,
         scheme=copy.scheme,
-        payload_length=len(copy.payload_bits or ""),
+        payload_length=bit_len,
         psnr_db=copy.psnr_db,
         created_at=copy.created_at,
     )

@@ -33,6 +33,7 @@ services:
       STORAGE_ROOT: /app/data/storage
       LEAKPROOF_DATA_DIR: /app/data/leakproof
       CORS_ORIGINS: '["${PUBLIC_ORIGIN:-http://localhost:8080}"]'
+      WATERMARK_SECRET: ${WATERMARK_SECRET}
     volumes:
       - appdata:/app/data
     depends_on:

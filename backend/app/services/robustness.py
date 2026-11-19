@@ -228,16 +228,6 @@ def _extract_bits(
         )
 
         alignment = align(bgr, reference_bgr)
-        print(
-    "[ALIGN DEBUG]",
-    "ok:", alignment["ok"],
-    "inliers:", alignment["inliers"],
-    "inlier_ratio:", alignment["inlier_ratio"],
-    "reproj_rmse:", alignment["reproj_rmse"],
-    "reason:", alignment["reason"],
-    "geometry:", alignment["geometry"],
-)
-
         if not alignment["ok"]:
             raise ValueError(
                 f"Geometric alignment failed: {alignment['reason']}"

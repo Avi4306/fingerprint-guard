@@ -89,7 +89,7 @@ def build_visuals(analysis: dict, original, suspicious, issued=None, out_dir=Non
             res = np.clip(np.abs(iss.astype(np.int16) - orig.astype(np.int16)) * 25, 0, 255).astype(np.uint8)
             save("watermark_residual", res)
 
-    ok = analysis["alignment"]["ok"] and "warped" in arr
+    ok = bool((analysis.get("alignment") or {}).get("ok")) and "warped" in arr
     paths["reconstruction_ok"] = bool(ok)
     if not ok:
         return paths

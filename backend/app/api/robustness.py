@@ -18,7 +18,7 @@ from app.schemas.schemas import (
 )
 from app.services.auth import ADMIN, INVESTIGATOR, VIEWER
 from app.services.fingerprint_service import WatermarkError
-from leakproof.config import WM_VERSION
+from leakproof.config import PAYLOAD_BITS, WM_VERSION
 from app.services.robustness import ATTACKS, combine_copies, make_attack_sample, run_suite, score_colluders
 from app.services.storage import StorageBackend, get_storage
 from app.utils.imaging import RasterImage, decode_raster, encode_png
@@ -151,7 +151,7 @@ def run_robustness_test(
         copy_id=copy.id,
         source_id=copy.source_id,
         engine=WM_VERSION,
-        payload_bits=len(copy.payload_bits),
+        payload_bits=PAYLOAD_BITS,
         trials=payload.trials,
         detection_threshold=payload.detection_threshold,
         **result,
