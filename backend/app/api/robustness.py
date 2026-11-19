@@ -1,4 +1,7 @@
 from math import isfinite
+import base64
+
+import cv2
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select
@@ -252,6 +255,9 @@ def run_collusion(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     detected = sum(1 for r in results if r["detected"])
+    ok, encoded_preview = cv2.imencode(".png", cv2.cvtColor(combined, cv2.COLOR_RGB2BGR))
+    if not ok:
+        raise HTTPException(status_code=500, detail="Could not encode the collusion preview")
     db.add(
         AuditLog(
             action="robustness.collusion",
@@ -270,6 +276,7 @@ def run_collusion(
         colluder_count=len(copies),
         detected_count=detected,
         results=results,
+        preview_data_url="data:image/png;base64," + base64.b64encode(encoded_preview.tobytes()).decode("ascii"),
         note=(
             "Detection of a colluder means its payload is still recoverable from the combined image. "
             "It is probabilistic evidence, not proof of who leaked the image."

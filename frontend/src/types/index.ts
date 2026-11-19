@@ -163,6 +163,7 @@ export interface CollusionReport {
     detected: boolean;
   }[];
   note: string;
+  preview_data_url: string;
 }
 
 export interface InvestigationSummary {

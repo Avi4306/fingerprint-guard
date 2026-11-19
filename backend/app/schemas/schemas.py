@@ -231,6 +231,7 @@ class CollusionReport(BaseModel):
     detected_count: int
     results: list[ColluderResult]
     note: str
+    preview_data_url: str
 
 
 # ---------- Investigations ----------

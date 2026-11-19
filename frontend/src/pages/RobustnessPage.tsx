@@ -294,7 +294,24 @@ function CollusionTest({ copies }: { copies: FingerprintCopy[] }) {
   const [mode, setMode] = useState<"average" | "random">("average");
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<CollusionReport | null>(null);
+  const [investigation, setInvestigation] = useState<InvestigationDetail | null>(null);
+  const [investigating, setInvestigating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const previewToBlob = (dataUrl: string): Blob => {
+    const [header, encoded] = dataUrl.split(",", 2);
+    const mime = /^data:(.*?);base64$/.exec(header)?.[1] ?? "image/png";
+    if (!encoded) throw new Error("The combined image preview is empty.");
+    const binary = atob(encoded);
+    const chunks: ArrayBuffer[] = [];
+    for (let offset = 0; offset < binary.length; offset += 64 * 1024) {
+      const end = Math.min(offset + 64 * 1024, binary.length);
+      const chunk = new Uint8Array(end - offset);
+      for (let i = offset; i < end; i += 1) chunk[i - offset] = binary.charCodeAt(i);
+      chunks.push(chunk.buffer as ArrayBuffer);
+    }
+    return new Blob(chunks, { type: mime });
+  };
 
   // Collusion only makes sense for copies of the same source image.
   const sourceId = chosen.length > 0 ? copies.find((c) => c.id === chosen[0])?.source_id : undefined;
@@ -302,6 +319,7 @@ function CollusionTest({ copies }: { copies: FingerprintCopy[] }) {
 
   const toggle = (id: string) => {
     setReport(null);
+    setInvestigation(null);
     setChosen((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev.length < 5 ? [...prev, id] : prev));
   };
 
@@ -309,12 +327,30 @@ function CollusionTest({ copies }: { copies: FingerprintCopy[] }) {
     setBusy(true);
     setError(null);
     setReport(null);
+    setInvestigation(null);
     try {
       setReport(await apiPost<CollusionReport>("/robustness/collusion", { copy_ids: chosen, mode }));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "The collusion test could not be completed.");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const investigateCombined = async () => {
+    if (!report?.preview_data_url) return;
+    setInvestigating(true);
+    setError(null);
+    setInvestigation(null);
+    try {
+      const blob = previewToBlob(report.preview_data_url);
+      const form = new FormData();
+      form.append("file", blob, "collusion-simulation.png");
+      setInvestigation(await apiUpload<InvestigationDetail>("/leaks/detect", form));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Leak detection failed: ${String(err)}`);
+    } finally {
+      setInvestigating(false);
     }
   };
 
@@ -354,6 +390,17 @@ function CollusionTest({ copies }: { copies: FingerprintCopy[] }) {
       {report && (
         <div className="space-y-3">
           <Notice tone="warning">{report.note}</Notice>
+          <div className="space-y-2">
+            <h3 className="text-sm font-semibold">Combined image preview</h3>
+            <img
+              src={report.preview_data_url}
+              alt="Image produced by the collusion simulation"
+              className="max-h-[32rem] max-w-full rounded-lg border border-slate-200 object-contain"
+            />
+            <button type="button" className="btn-primary" disabled={investigating} onClick={() => void investigateCombined()}>
+              {investigating ? "Running leak detection…" : "Run leak detection on combined image"}
+            </button>
+          </div>
           <p className="text-sm">
             Detected {report.detected_count} of {report.colluder_count} colluding fingerprints.
           </p>
@@ -366,6 +413,7 @@ function CollusionTest({ copies }: { copies: FingerprintCopy[] }) {
               </li>
             ))}
           </ul>
+          {investigation && <InvestigationReport detail={investigation} />}
         </div>
       )}
     </section>
