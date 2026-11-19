@@ -4,19 +4,74 @@ Fingerprint Guard gives each recipient of an image a unique, invisible fingerpri
 
 The system has three parts:
 
-- **Fingerprinting.** Each copy carries a hidden payload, embedded either with a classical spread-spectrum watermark or with a trained neural encoder and decoder (HiDDeN-style).
+- **Fingerprinting.** Each issued copy carries a unique 64-bit recipient fingerprint, invisibly embedded with DCT-QIM watermarking.
 - **Robustness testing.** Common edits (JPEG, WebP, resize, crop, blur, noise, screenshot-style re-capture) can be applied to a copy to measure whether its fingerprint survives. Each attack level can preview its deterministic first trial and send that exact image into leak detection for a full investigation report.
-- **Leak investigation.** A suspected leaked image is checked against exact hashes, the watermark decoder, and a recipient code book. The verdict is evidence for human review.
-- **AI visual retrieval.** A locally stored pretrained ImageNet ResNet-18 ranks up to five registered source images. Sources at or above the configured similarity threshold proceed to watermark and recipient-copy analysis; the AI score itself never identifies a recipient. The weights are stored at `backend/models/resnet18-f37072fd.pth` and included in the backend image.
+- **Leak investigation.** A suspected leaked image is checked against exact hashes, DCT-QIM watermark evidence, issued-copy correlation, and image-forensics findings. The verdict is evidence for human review.
+- **AI visual retrieval.** A locally stored pretrained ImageNet ResNet-18 ranks likely registered source images. The whole image and overlapping regions are searched, which helps with cropped images and composites. The AI score itself never identifies a recipient.
 - **Legacy copies.** Copies marked `rs` use a retired fingerprint format and cannot be attributed by the current DCT-QIM detector. Select those recipients on the source distribution page and use **Create / upgrade** to replace the stored copy; download and redistribute the replacement. The previous file is archived, but copies already downloaded by recipients are not changed.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Admin[Administrator] --> UI[React + TypeScript frontend]
+    Investigator[Investigator] --> UI
+    UI --> API[FastAPI backend]
+    API --> DB[(PostgreSQL)]
+    API --> Storage[Protected image storage]
+    API --> Issuance[Fingerprint issuance]
+    Issuance --> DCT[DCT-QIM watermark embedder]
+    DCT --> Copies[Employee-specific copies]
+    Copies --> Storage
+    API --> Investigation[Leak investigation]
+    Investigation --> Hash[SHA-256 exact-copy check]
+    Investigation --> AI[Local ResNet-18 source retrieval]
+    Investigation --> Align[SIFT + RANSAC alignment]
+    Align --> Extract[Blind DCT-QIM extraction]
+    Align --> Correlation[Issued-copy pattern correlation]
+    Align --> Forensics[Modification analysis]
+```
+
+## Project flow
+
+### 1. Issue protected copies
+
+1. An administrator uploads a confidential source image.
+2. The system creates a different HMAC-based 64-bit fingerprint for every selected recipient.
+3. The fingerprint is embedded invisibly with DCT-QIM in low-frequency DCT coefficients of repeated 8×8 image blocks.
+4. The system saves the source, protected copy, SHA-256 hashes, watermark settings, and signed Ed25519 issuance record.
+5. Each recipient receives their own protected copy.
+
+### 2. Investigate a suspected leak
+
+1. The investigator uploads the suspected image.
+2. The system checks whether its SHA-256 hash exactly matches an issued copy.
+3. If it is not an exact match, ResNet-18 ranks likely source images from the whole upload and overlapping regions.
+4. SIFT features and RANSAC estimate a homography to align the matching leaked region with the stored source. Alignment handles crop, resize, rotation, and moderate perspective distortion.
+5. Blind extraction reads DCT-QIM votes only from the valid aligned overlap, then ranks employee fingerprints.
+6. Correlation compares the aligned leaked image with each issued copy's expected watermark pattern: `issued copy − original source`.
+7. Modification analysis reports measurable crop, rotation, resize, blur, compression, tone changes, local edits, and capture indicators.
+
+### 3. Interpret the verdict
+
+| Verdict | Meaning |
+| --- | --- |
+| Exact copy match | The upload is byte-identical to one issued copy. |
+| Probable candidate | Blind fingerprint extraction strongly identifies one recipient. |
+| Confirmed candidate | Blind extraction and issued-copy correlation identify the same recipient. |
+| Collusion suspected | Multiple recipients have statistically supported watermark evidence. |
+| Inconclusive | Evidence is weak, conflicting, or insufficient. |
+| No match | No registered fingerprint was detected. |
+
+The result must be independently reviewed before any action is taken against a person.
 
 ## Important limits
 
 Read these before relying on the system.
 
-- **Verdicts are probabilistic.** A recipient is named only when one match is confident and clearly separated from the rest. Colluding recipients produce a `collusion_suspected` verdict that names nobody.
-- **The spread-spectrum engine does not survive geometry changes.** Cropping, rotation, perspective warp and resizing can defeat it. The robustness report marks these attacks.
-- **The neural engine needs a trained model.** Without a usable checkpoint it refuses to embed. Checkpoints trained locally are recorded as `local`. A checkpoint is recorded as `pretrained` only if its SHA-256 matches the sidecar file.
+- **Verdicts are probabilistic.** A probable candidate has strong blind watermark evidence. A confirmed candidate also has matching issued-copy correlation. Collusion can support multiple recipients without identifying one person.
+- **Watermark robustness has limits.** Heavy blur, severe compression, very small crops, and transformations that prevent alignment can make attribution impossible.
+- **Source retrieval is not attribution.** ResNet-18 finds likely source images; it never identifies a recipient by itself.
 - **Tardos codes are underpowered at 64 bits.** They are included for comparison. Reed–Solomon indexes are the default because they are exact.
 - **Thresholds need calibration.** The defaults in `backend/.env.example` are starting points. Calibrate them on your own images before acting on a verdict.
 - **Rate limits are per process.** The limiter is in memory, so run one backend worker. Move the limiter to shared storage before scaling out.
@@ -69,6 +124,57 @@ docker compose exec backend python -m app.cli create-user --username admin --rol
 Open `http://localhost:8080`. Requires Docker Compose v2.24 or newer.
 
 Production refuses to start unless `WATERMARK_SECRET` is 64 hex characters, `DATABASE_URL` is PostgreSQL, `CORS_ORIGINS` lists explicit origins, and session lifetime is 24 hours or less. These checks are in `app/core/config.py`.
+
+## Resetting local data
+
+Use these commands only for a local development or demonstration environment. They remove data and cannot be undone.
+
+### Empty the database but keep its tables
+
+This removes users, recipients, source-image records, issued-copy records, audit entries, and investigations from PostgreSQL. It keeps the PostgreSQL database, schema, and Docker volumes. Stored image files in the `appdata` volume are not removed.
+
+```powershell
+docker compose exec db psql -U fingerprint -d fingerprint
+```
+
+At the `psql` prompt, run:
+
+```sql
+DO $$
+DECLARE
+    item RECORD;
+BEGIN
+    FOR item IN
+        SELECT tablename
+        FROM pg_tables
+        WHERE schemaname = 'public'
+    LOOP
+        EXECUTE format('TRUNCATE TABLE %I.%I RESTART IDENTITY CASCADE', 'public', item.tablename);
+    END LOOP;
+END $$;
+```
+
+Exit PostgreSQL with:
+
+```sql
+\q
+```
+
+Create a new administrator afterwards:
+
+```powershell
+docker compose exec backend python -m app.cli create-user --username admin --role admin
+```
+
+### Completely reset the local application
+
+This removes both PostgreSQL data and stored originals, issued copies, investigation uploads, visual evidence, and local watermark keys. The next startup creates empty volumes; create a new administrator and upload images again.
+
+```powershell
+docker compose down -v
+docker compose up --build -d
+docker compose exec backend python -m app.cli create-user --username admin --role admin
+```
 
 ## Roles
 
