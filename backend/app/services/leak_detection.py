@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import asdict, dataclass, field
 import tempfile
 from pathlib import Path
@@ -65,6 +66,23 @@ class Decision:
     copy_id: str | None
     confidence: float
     reasons: list[str]
+
+
+def _json_safe(value):
+    """Convert analysis output into PostgreSQL JSON-compatible values.
+
+    Exact-image metrics can legitimately produce infinity (for example, PSNR
+    for two identical images), but JSON and PostgreSQL's JSON type reject it.
+    """
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 def _not_evaluable(source, note):
@@ -1060,6 +1078,8 @@ def run_investigation(
         "image_forensics": forensics_output,
         "visual_evidence": visuals_output,
     }
+
+    result = _json_safe(result)
 
     investigation = Investigation(
         id=investigation_id,
