@@ -11,6 +11,8 @@ interface SourceRow {
   confidence?: number;
   margin?: number | null;
   effective_bits?: number;
+  ranked?: { recipient_name?: string; recipient_reference?: string; matched_bits?: number; total_bits?: number; bra?: number; p_value?: number }[];
+  notes?: string[];
 }
 
 const FALLBACK_DISCLAIMER =
@@ -198,6 +200,7 @@ export function InvestigationReport({ detail }: { detail: InvestigationDetail })
     : [];
   const matchedCopy = detail.result.matched_copy;
   const visualMatches = detail.result.ai_visual_retrieval;
+  const modification = detail.result.modification_analysis as { status?: string; reason?: string; findings?: { type?: string; status?: string; confidence?: string; summary?: string }[] } | undefined;
 
   return (
     <div className="space-y-4">
@@ -246,6 +249,28 @@ export function InvestigationReport({ detail }: { detail: InvestigationDetail })
         </dl>
       </section>
       <VisualEvidenceGallery detail={detail} />
+      <section className="card space-y-3">
+        <div>
+          <h2 className="font-semibold">Image modification analysis</h2>
+          <p className="text-xs text-slate-500">This checks visible changes against a matched source image; it is separate from recipient attribution.</p>
+        </div>
+        {modification?.status === "completed" ? (
+          modification.findings?.length ? (
+            <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+              {modification.findings.map((finding, index) => (
+                <li key={`${finding.type ?? "finding"}-${index}`} className="px-3 py-2 text-sm">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium">{finding.type?.replace(/_/g, " ") ?? "Finding"}</span>
+                    <span className="rounded bg-slate-100 px-2 py-0.5 text-xs">{finding.status ?? "—"}</span>
+                    <span className="text-xs text-slate-500">{finding.confidence ?? ""}</span>
+                  </div>
+                  {finding.summary && <p className="mt-1 text-slate-600">{finding.summary}</p>}
+                </li>
+              ))}
+            </ul>
+          ) : <p className="text-sm text-slate-500">Analysis completed; no findings were returned.</p>
+        ) : <p className="text-sm text-slate-500">{modification?.reason ?? "Modification analysis was not run because no source image was identified."}</p>}
+      </section>
       {visualMatches && (
         <section className="card space-y-3">
           <div>
@@ -302,6 +327,24 @@ export function InvestigationReport({ detail }: { detail: InvestigationDetail })
               ))}
             </tbody>
           </table>
+          {sources.some((source) => source.ranked?.length) && (
+            <div className="mt-4 space-y-3">
+              <h3 className="text-sm font-semibold">Top recipient candidates per source</h3>
+              {sources.filter((source) => source.ranked?.length).map((source, index) => (
+                <div key={`${source.source_title ?? "source"}-${index}`} className="rounded-lg border border-slate-200 p-3">
+                  <h4 className="text-sm font-medium">{source.source_title}</h4>
+                  <ol className="mt-2 space-y-1 text-sm">
+                    {source.ranked?.slice(0, 3).map((candidate, candidateIndex) => (
+                      <li key={`${candidate.recipient_reference ?? candidate.recipient_name ?? "candidate"}-${candidateIndex}`} className="flex flex-wrap justify-between gap-2 text-slate-600">
+                        <span>#{candidateIndex + 1} {candidate.recipient_name ?? candidate.recipient_reference ?? "Candidate"}</span>
+                        <span>{candidate.matched_bits ?? 0}/{candidate.total_bits ?? 0} bits ({fixed(candidate.bra, 1)}%)</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
     </div>

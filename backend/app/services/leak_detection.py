@@ -291,25 +291,12 @@ def _evaluate_source(source, copies, image_bgr, storage):
     )
 
     attempts = []
-
-    try:
-        direct = extract_watermark(
-            image_bgr,
-            delta=delta,
-            nbits=PAYLOAD_BITS,
-            expected_size=(source.width, source.height),
-        )
-        attempts.append({
-            "method": "direct",
-            "extracted": direct,
-            "geometry": None,
-        })
-    except (ValueError, cv2.error) as exc:
-        direct_error = str(exc)
-    else:
-        direct_error = None
+    correlation_result = None
+    correlation_decision = None
+    correlation_error = None
 
     alignment_result = align(image_bgr, original_bgr)
+    direct_error = None
 
     if alignment_result["ok"]:
         try:
@@ -328,17 +315,6 @@ def _evaluate_source(source, copies, image_bgr, storage):
             alignment_result["reason"] = (
                 f"Aligned extraction failed: {exc}"
             )
-
-        if not attempts:
-            notes = [
-                direct_error or "Direct extraction failed.",
-                alignment_result.get("reason", "Alignment failed."),
-            ]
-            return _not_evaluable(source, " ".join(notes))
-
-        correlation_result = None
-        correlation_decision = None
-        correlation_error = None
 
         if alignment_result["ok"]:
             issued_images = {}
@@ -369,7 +345,13 @@ def _evaluate_source(source, copies, image_bgr, storage):
                 except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
                     correlation_error = f"Correlation failed: {exc}"
 
-        evaluated = []
+    if not attempts:
+        return _not_evaluable(source, " ".join(filter(None, [
+            direct_error,
+            alignment_result.get("reason", "No source region could be aligned."),
+        ])))
+
+    evaluated = []
 
     for attempt in attempts:
         ranked = rank_candidates(
@@ -478,7 +460,7 @@ def _evaluate_source(source, copies, image_bgr, storage):
         threshold=None,
         margin=decision.get("margin"),
         best_copy_id=best["copy_id"] if best else None,
-        ranked=ranked_output,
+        ranked=ranked_output[:3],
         notes=notes,
         correlation=correlation_output,
     )

@@ -53,6 +53,30 @@ def _source_embedding(source: Any, rgb: np.ndarray, embedder: Any) -> np.ndarray
     return vector
 
 
+def _query_regions(rgb: np.ndarray) -> list[tuple[np.ndarray, list[float]]]:
+    """Whole image plus overlapping tiles, so a composite/cropped leak can match a source."""
+    h, w = rgb.shape[:2]
+    regions: list[tuple[np.ndarray, list[float]]] = [(rgb, [0.0, 0.0, 1.0, 1.0])]
+    # Two scales balance coverage and cost. Coordinates are normalized x/y/w/h.
+    for divisions, overlap in ((2, 0.12), (3, 0.08)):
+        tile_w, tile_h = int(w / divisions), int(h / divisions)
+        step_x = max(1, int(tile_w * (1 - overlap)))
+        step_y = max(1, int(tile_h * (1 - overlap)))
+        xs = list(range(0, max(1, w - tile_w + 1), step_x))
+        ys = list(range(0, max(1, h - tile_h + 1), step_y))
+        if not xs or xs[-1] != w - tile_w:
+            xs.append(max(0, w - tile_w))
+        if not ys or ys[-1] != h - tile_h:
+            ys.append(max(0, h - tile_h))
+        for y in sorted(set(ys)):
+            for x in sorted(set(xs)):
+                if min(tile_w, tile_h) < 96:
+                    continue
+                regions.append((rgb[y:y + tile_h, x:x + tile_w],
+                                [x / w, y / h, tile_w / w, tile_h / h]))
+    return regions
+
+
 def rank_visual_sources(
     query_rgb: np.ndarray,
     sources: list[tuple[Any, bytes]],
@@ -71,19 +95,26 @@ def rank_visual_sources(
         }
     try:
         embedder, threshold = _get_embedder()
-        query = _embedding(query_rgb, embedder)
+        query_regions = [(_embedding(region, embedder), box)
+                         for region, box in _query_regions(query_rgb)]
         ranked = []
         for source, source_data in sources:
             try:
                 from app.utils.imaging import decode_raster
 
                 candidate = decode_raster(source_data).rgb
-                score = float(np.dot(query, _source_embedding(source, candidate, embedder)))
+                source_vector = _source_embedding(source, candidate, embedder)
+                score, region = max(
+                    ((float(np.dot(vector, source_vector)), box)
+                     for vector, box in query_regions),
+                    key=lambda item: item[0],
+                )
                 ranked.append({
                     "source_id": source.id,
                     "source_title": source.title,
                     "similarity": round(score, 4),
                     "selected": score >= threshold,
+                    "matched_region": region,
                 })
             except (ValueError, OSError):
                 # A bad candidate should not prevent other sources from being ranked.
@@ -95,7 +126,7 @@ def rank_visual_sources(
             "model": MODEL_NAME,
             "score_type": "cosine similarity; not a probability",
             "threshold": threshold,
-            "note": "Only sources at or above the threshold are checked for recipient fingerprints. Visual similarity alone does not identify a recipient.",
+            "note": "The whole image and overlapping regions are searched. Selected source candidates are geometrically aligned so watermark votes come only from overlapping pixels. Visual similarity alone does not identify a recipient.",
             "matches": ranked[:limit],
         }
     except Exception as exc:
