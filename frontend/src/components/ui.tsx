@@ -31,6 +31,7 @@ export function Notice({ tone = "info", children }: { tone?: NoticeTone; childre
 
 const VERDICT_STYLES: Record<string, { label: string; className: string }> = {
   exact_copy_match: { label: "Exact copy match", className: "bg-red-100 text-red-800" },
+  confirmed_candidate: { label: "Confirmed candidate", className: "bg-red-100 text-red-800" },
   probable_source: { label: "Probable source", className: "bg-amber-100 text-amber-900" },
   collusion_suspected: { label: "Collusion suspected", className: "bg-purple-100 text-purple-800" },
   inconclusive: { label: "Inconclusive", className: "bg-slate-200 text-slate-700" },

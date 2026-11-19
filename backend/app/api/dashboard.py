@@ -7,7 +7,7 @@ from app.database.models import AuditLog, FingerprintCopy, Investigation, Recipi
 from app.database.session import get_db
 from app.schemas.schemas import AuditEntryOut, DashboardOut, DashboardStats
 from app.services.auth import VIEWER
-from app.services.leak_detection import VERDICT_EXACT, VERDICT_PROBABLE
+from app.services.leak_detection import VERDICT_CONFIRMED, VERDICT_EXACT, VERDICT_PROBABLE
 
 router = APIRouter(
     prefix="/dashboard",
@@ -25,7 +25,7 @@ def get_dashboard(db: Session = Depends(get_db)):
         total_investigations=db.scalar(select(func.count(Investigation.id))) or 0,
         successful_detections=db.scalar(
             select(func.count(Investigation.id)).where(
-                Investigation.verdict.in_([VERDICT_EXACT, VERDICT_PROBABLE])
+                Investigation.verdict.in_([VERDICT_EXACT, VERDICT_CONFIRMED, VERDICT_PROBABLE])
             )
         )
         or 0,

@@ -27,6 +27,7 @@ from leakproof.modules.modification import analyze_modifications
 from leakproof.modules.image_forensics import analyze_image
 from leakproof.modules.visuals import build_visuals, four_panel
 VERDICT_EXACT = "exact_copy_match"
+VERDICT_CONFIRMED = "confirmed_candidate"
 VERDICT_PROBABLE = "probable_source"
 VERDICT_COLLUSION = "collusion_suspected"
 VERDICT_INCONCLUSIVE = "inconclusive"
@@ -52,6 +53,7 @@ class SourceEvidence:
     margin: float | None
     best_copy_id: str | None
     ranked: list[dict]
+    supported_candidates: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     correlation: dict | None = None
 
@@ -461,6 +463,10 @@ def _evaluate_source(source, copies, image_bgr, storage):
         margin=decision.get("margin"),
         best_copy_id=best["copy_id"] if best else None,
         ranked=ranked_output[:3],
+        supported_candidates=[
+            item for item in ranked_output
+            if item["recipient_id"] in decision.get("candidates", [])
+        ],
         notes=notes,
         correlation=correlation_output,
     )
@@ -522,18 +528,6 @@ def decide(evidences, exact_hits):
         if evidence.ranked:
             blind_recipient = evidence.ranked[0].get("recipient_id")
 
-        if corr_status != "ATTRIBUTED":
-            return Decision(
-                VERDICT_INCONCLUSIVE,
-                None,
-                None,
-                0.0,
-                [
-                    f"Blind watermark attribution was not independently confirmed by correlation. Correlation status: {corr_status}.",
-                    "Both attribution signals must independently support the same recipient.",
-                ],
-            )
-
         if blind_recipient is None:
             return Decision(
                 VERDICT_INCONCLUSIVE,
@@ -541,8 +535,22 @@ def decide(evidences, exact_hits):
                 None,
                 0.0,
                 [
-                    "Correlation identified a recipient, but blind watermark evidence did not independently attribute one.",
-                    "Both attribution signals must independently support the same recipient.",
+                    "No recipient was available from the blind watermark ranking.",
+                ],
+            )
+
+        blind_copy = evidence.ranked[0]
+
+        if corr_status != "ATTRIBUTED":
+            return Decision(
+                VERDICT_PROBABLE,
+                evidence.source_id,
+                blind_copy.get("copy_id"),
+                evidence.confidence,
+                [
+                    "The blind watermark match statistically identifies this recipient.",
+                    f"Correlation did not independently confirm the pixel pattern (status: {corr_status or 'unavailable'}).",
+                    "This is a probable candidate and requires independent review.",
                 ],
             )
 
@@ -576,7 +584,7 @@ def decide(evidences, exact_hits):
             )
 
         return Decision(
-            VERDICT_PROBABLE,
+            VERDICT_CONFIRMED,
             evidence.source_id,
             correlation_copy.get("copy_id"),
             evidence.confidence,

@@ -12,6 +12,7 @@ interface SourceRow {
   margin?: number | null;
   effective_bits?: number;
   ranked?: { recipient_name?: string; recipient_reference?: string; matched_bits?: number; total_bits?: number; bra?: number; p_value?: number }[];
+  supported_candidates?: { recipient_name?: string; recipient_reference?: string; matched_bits?: number; total_bits?: number; bra?: number }[];
   notes?: string[];
 }
 
@@ -221,7 +222,7 @@ export function InvestigationReport({ detail }: { detail: InvestigationDetail })
             {decisionReasons.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}
           </ul>
         )}
-        {matchedCopy && (detail.verdict === "exact_copy_match" || detail.verdict === "probable_source") && (
+        {matchedCopy && (detail.verdict === "exact_copy_match" || detail.verdict === "probable_source" || detail.verdict === "confirmed_candidate") && (
           <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3">
             <h2 className="text-sm font-semibold text-emerald-950">Matched copy details</h2>
             <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">
@@ -341,6 +342,24 @@ export function InvestigationReport({ detail }: { detail: InvestigationDetail })
                       </li>
                     ))}
                   </ol>
+                </div>
+              ))}
+            </div>
+          )}
+          {sources.some((source) => source.supported_candidates?.length) && (
+            <div className="mt-4 space-y-3">
+              <h3 className="text-sm font-semibold">Statistically supported collusion candidates</h3>
+              {sources.filter((source) => source.supported_candidates?.length).map((source, index) => (
+                <div key={`${source.source_title ?? "source"}-supported-${index}`} className="rounded-lg border border-purple-200 bg-purple-50 p-3">
+                  <h4 className="text-sm font-medium">{source.source_title}</h4>
+                  <p className="mt-1 text-xs text-slate-600">These candidates passed the watermark threshold. The system does not select one recipient.</p>
+                  <ul className="mt-2 space-y-1 text-sm text-slate-700">
+                    {source.supported_candidates?.map((candidate, candidateIndex) => (
+                      <li key={`${candidate.recipient_reference ?? candidate.recipient_name ?? "candidate"}-${candidateIndex}`}>
+                        {candidate.recipient_name ?? candidate.recipient_reference ?? "Candidate"}: {candidate.matched_bits ?? 0}/{candidate.total_bits ?? 0} bits ({fixed(candidate.bra, 1)}%)
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               ))}
             </div>
